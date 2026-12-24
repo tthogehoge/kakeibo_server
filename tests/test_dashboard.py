@@ -147,6 +147,9 @@ class DashboardTest(unittest.TestCase):
         self.assertIn("account=A", html)
         self.assertNotIn("day=", html)
         self.assertNotIn("day_from=", html)
+        # 明細にカテゴリがあれば検索リンクにも載せる
+        self.assertIn("category=", html)
+        self.assertIn("%E7%B5%A6%E4%B8%8E", html)  # 給与 URL-encoded
 
     def test_search_page_and_rule_with_day_account(self):
         from datetime import date

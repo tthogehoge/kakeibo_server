@@ -355,11 +355,14 @@ def transactions(q, msg=""):
     trs = ""
     for r in rows:
         co = "".join(f'<option{" selected" if c == r["category"] else ""}>{h(c)}</option>' for c in catall)
-        # 口座・摘要のみ（毎月の日は空＝基本は日条件なし）
-        sq = urlencode({
+        # 口座・摘要（毎月の日は空）。カテゴリが付いていれば検索ページにも渡す
+        sq_params = {
             "account": r["account"] or "",
             "q": r["description"] or "",
-        })
+        }
+        if r["category"]:
+            sq_params["category"] = r["category"]
+        sq = urlencode(sq_params)
         trs += (f'<tr><td>{r["date"]}</td><td>{h(r["account"])}</td><td>{h(r["description"])}</td>'
                 f'<td class="n {cls(r["amount"])}">{yen(r["amount"])}</td>'
                 f'<td><form class="inline" method="post" action="/category">'
