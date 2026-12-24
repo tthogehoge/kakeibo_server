@@ -129,6 +129,30 @@ class DashboardTest(unittest.TestCase):
         self.assertNotIn("自由入力", html)
 
 
+
+    def test_search_uses_last_category_when_row_has_none(self):
+        """明細にカテゴリが無い検索では、直近で選んだカテゴリを初期選択する。"""
+        web.LAST_CATEGORY = ""
+        con = connect(self.db_path)
+        con.execute(
+            "INSERT INTO transactions(uid,account,date,description,amount,category) "
+            "VALUES(?,?,?,?,?,?)",
+            ("lc1", "A銀行", "2024-01-10", "コンビニ", -500, ""),
+        )
+        con.commit()
+        con.close()
+        # まだ直近なし → 空
+        html = web.search_page({"account": ["A銀行"], "q": ["コンビニ"]})
+        self.assertNotRegex(html, r'<option value="食費"[^>]*selected')
+        # 直近を設定
+        web.remember_category("食費")
+        html = web.search_page({"account": ["A銀行"], "q": ["コンビニ"]})
+        self.assertRegex(html, r'<option value="食費"[^>]*selected')
+        # クエリで明示されていればそちら優先
+        html = web.search_page({"account": ["A銀行"], "q": ["コンビニ"], "category": ["給与"]})
+        self.assertRegex(html, r'<option value="給与"[^>]*selected')
+        self.assertNotRegex(html, r'<option value="食費"[^>]*selected')
+
     def test_transactions_has_per_row_search_link(self):
         con = connect(self.db_path)
         con.execute(

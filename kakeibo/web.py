@@ -30,6 +30,17 @@ def reload_categories():
     NEUTRAL_CATS = _CATS["neutral"]
     return _CATS
 
+
+# 直近で選んだカテゴリ（明細にカテゴリが無いときの検索ページ初期値）
+LAST_CATEGORY = ""
+
+
+def remember_category(cat: str) -> None:
+    global LAST_CATEGORY
+    cat = (cat or "").strip()
+    if cat:
+        LAST_CATEGORY = cat
+
 CSS = """
 body{font-family:system-ui,"Hiragino Sans","Yu Gothic",sans-serif;margin:0;background:#f5f6f8;color:#222}
 header{background:#1f3a5f;color:#fff;padding:12px 24px;display:flex;gap:24px;align-items:center}
@@ -613,7 +624,8 @@ def search_page(q, msg="", err=False):
     edit_index = _gq("edit")
     edit_hidden = f'<input type="hidden" name="edit_index" value="{h(edit_index)}">' if edit_index else ""
     rule_btn = "ルールを更新" if edit_index else "ルール登録のみ"
-    selected_cat = _gq("category")
+    # クエリにカテゴリが無ければ直近選択を使う
+    selected_cat = _gq("category") or LAST_CATEGORY
     cat_opts_one = "".join(
         f'<option value="{h(c)}"{" selected" if c == selected_cat else ""}>{h(c)}</option>' for c in catall
     )
@@ -760,6 +772,7 @@ def do_search_apply(fields):
     n = cur.rowcount
     con.commit()
     con.close()
+    remember_category(cat)
     msg = f"{n}件に「{cat}」を適用しました"
     edit_index = _one_field(fields, "edit_index")
     if _one_field(fields, "also_rule") == "1":
@@ -776,6 +789,7 @@ def do_search_rule(fields):
     if not ok:
         return err
     cat = _one_field(fields, "category")
+    remember_category(cat)
     edit_index = _one_field(fields, "edit_index")
     msg = f"ルールを{verb}しました: " + " / ".join(parts)
     return search_page(_search_page_q(fields, cat=cat, edit_index=edit_index), msg)
@@ -787,6 +801,7 @@ def set_category(f):
     con.execute("UPDATE transactions SET category=? WHERE id=?", (cat, f["id"]))
     con.commit()
     con.close()
+    remember_category(cat)
 
 
 def rules_page(msg="", err=False):
