@@ -130,9 +130,22 @@ class DashboardTest(unittest.TestCase):
 
 
     def test_transactions_has_per_row_search_link(self):
+        con = connect(self.db_path)
+        con.execute(
+            "INSERT INTO transactions(uid,account,date,description,amount,category) "
+            "VALUES(?,?,?,?,?,?)",
+            ("sr1", "A銀行", "2024-01-25", "給与振込", 100, "給与"),
+        )
+        con.commit()
+        con.close()
         html = web.transactions({})
         self.assertIn("/search?", html)
         self.assertNotIn("同摘要も", html)
+        # 明細の検索リンクに開始日・終了日を付けない（全期間でヒットさせる）
+        self.assertNotIn("date_from=", html)
+        self.assertNotIn("date_to=", html)
+        self.assertIn("account=A", html)
+        self.assertIn("day=25", html)
 
     def test_search_page_and_rule_with_day_account(self):
         from datetime import date

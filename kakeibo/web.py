@@ -355,12 +355,10 @@ def transactions(q, msg=""):
     trs = ""
     for r in rows:
         co = "".join(f'<option{" selected" if c == r["category"] else ""}>{h(c)}</option>' for c in catall)
-        # この明細の口座・日付・摘要で検索（毎月同日パターンのルール作り用）
+        # 口座・摘要・毎月の日で検索（開始日/終了日は付けない＝全期間）
         day = (r["date"] or "")[8:10] if r["date"] else ""
         sq = urlencode({
             "account": r["account"] or "",
-            "date_from": r["date"] or "",
-            "date_to": r["date"] or "",
             "q": r["description"] or "",
             "day": day.lstrip("0") or day,
         })
@@ -377,7 +375,7 @@ def transactions(q, msg=""):
 <input type="month" name="month" value="{h(g('month'))}">{sel(g('account'), accts, 'account')}{sel(g('category'), catall, 'category')}
 <input name="q" placeholder="摘要を検索" value="{h(g('q'))}"><button>絞り込み</button> <a href="/transactions">クリア</a></form>
 <p>{len(rows)}件 / 合計 <b class="{cls(total)}">{yen(total)}</b> 円（最大500件表示）</p>
-<p style="font-size:13px;color:#666">「検索」で同口座・同日の明細を開き、ルール登録（例: 毎月25日・この口座・この摘要→給与）ができます。</p>
+<p style="font-size:13px;color:#666">「検索」で同口座・同摘要・毎月同日の明細を全期間から開き、ルール登録（例: 毎月25日・この口座・この摘要→給与）ができます。</p>
 <table><tr><th>日付</th><th>口座</th><th>摘要</th><th class="n">金額</th><th>カテゴリ</th></tr>{trs}</table></div>"""
     return page("明細", body, msg)
 
@@ -578,8 +576,7 @@ def search_page(q, msg="", err=False):
 <button type="submit">検索</button>
 <a href="/search">クリア</a>
 </form>
-<p style="font-size:13px;color:#666">明細の「検索」から来た場合は口座・日付・摘要が入っています。
-「毎月の日」を使うと日付範囲を外して同日の過去分もまとめて見られます。</p>
+<p style="font-size:13px;color:#666">明細の「検索」から来た場合は口座・摘要・毎月の日が入っています（開始日・終了日は空＝全期間）。</p>
 </div>"""
 
     if not has_filter:
