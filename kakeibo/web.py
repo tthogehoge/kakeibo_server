@@ -9,10 +9,17 @@ from urllib.parse import urlparse, parse_qs, urlencode
 from .profile import load_profiles
 from .parse import parse_file
 from .db import connect, insert_many
-from .categorize import load_rules, make_categorizer
+from .categorize import load_rules, make_categorizer, load_categories
 
-CFG = {"db": os.environ.get("KAKEIBO_DB", "kakeibo.db"), "profiles": "profiles", "rules": "rules.toml"}
-CATS = ["食費", "住居", "光熱費", "通信費", "交通費", "日用品", "通販", "医療", "娯楽", "給与", "未分類", "収入(未分類)"]
+CFG = {
+    "db": os.environ.get("KAKEIBO_DB", "kakeibo.db"),
+    "profiles": "profiles",
+    "rules": "rules.toml",
+    "categories": "categories.toml",
+}
+_CATS = load_categories(CFG["categories"])
+CATS = _CATS["all"]
+NEUTRAL_CATS = _CATS["neutral"]
 
 CSS = """
 body{font-family:system-ui,"Hiragino Sans","Yu Gothic",sans-serif;margin:0;background:#f5f6f8;color:#222}
@@ -202,9 +209,16 @@ def asset_chart(rows):
 
 def dashboard(q):
     con = connect(CFG["db"])
-    months = con.execute("SELECT substr(date,1,7) m, SUM(CASE WHEN amount>0 THEN amount END) inc,"
-                         " SUM(CASE WHEN amount<0 THEN amount END) exp, SUM(amount) net"
-                         " FROM transactions GROUP BY m ORDER BY m").fetchall()
+    neutral = tuple(NEUTRAL_CATS)
+    not_neutral = (" AND (category IS NULL OR category NOT IN (%s))" % ",".join("?" * len(neutral))) if neutral else ""
+    months = con.execute(
+        "SELECT substr(date,1,7) m,"
+        " SUM(CASE WHEN amount>0" + not_neutral + " THEN amount END) inc,"
+        " SUM(CASE WHEN amount<0" + not_neutral + " THEN amount END) exp,"
+        " SUM(CASE WHEN 1=1" + not_neutral + " THEN amount END) net"
+        " FROM transactions GROUP BY m ORDER BY m",
+        (neutral * 3) if neutral else (),
+    ).fetchall()
     years = sorted({m["m"][:4] for m in months})
     period = q.get("period", ["year"])[0]
     if period not in ("year", "month"):
@@ -215,9 +229,14 @@ def dashboard(q):
         selected_year = years[-1] if years else ""
 
     if period == "year":
-        rows = con.execute("SELECT substr(date,1,4) m, SUM(CASE WHEN amount>0 THEN amount END) inc,"
-                           " SUM(CASE WHEN amount<0 THEN amount END) exp, SUM(amount) net"
-                           " FROM transactions GROUP BY m ORDER BY m").fetchall()
+        rows = con.execute(
+            "SELECT substr(date,1,4) m,"
+            " SUM(CASE WHEN amount>0" + not_neutral + " THEN amount END) inc,"
+            " SUM(CASE WHEN amount<0" + not_neutral + " THEN amount END) exp,"
+            " SUM(CASE WHEN 1=1" + not_neutral + " THEN amount END) net"
+            " FROM transactions GROUP BY m ORDER BY m",
+            (neutral * 3) if neutral else (),
+        ).fetchall()
         table_label = "年"
         category_where = "substr(date,1,4)=?"
         category_args = (selected_year,) if selected_year else ("",)
@@ -242,16 +261,18 @@ def dashboard(q):
 
     cat_sql = (f"SELECT category, SUM(amount) s FROM transactions WHERE amount<0"
                f"{' AND ' + category_where if selected_year else ''}"
+               f"{not_neutral}"
                " GROUP BY category ORDER BY s")
-    cats = con.execute(cat_sql, category_args if selected_year else ()).fetchall()
+    cats = con.execute(cat_sql, (category_args if selected_year else ()) + neutral).fetchall()
     tot = -sum(c["s"] for c in cats) or 1
     income_items = []
     expense_items = []
     if period == "month" and selected_year:
         income_rows = con.execute(
             "SELECT category, SUM(amount) s FROM transactions "
-            "WHERE amount>0 AND substr(date,1,7)=? GROUP BY category ORDER BY s DESC",
-            (sel,),
+            "WHERE amount>0 AND substr(date,1,7)=?" + not_neutral +
+            " GROUP BY category ORDER BY s DESC",
+            (sel,) + neutral,
         ).fetchall()
         income_items = [{"name": r["category"] or "未分類", "value": r["s"]} for r in income_rows]
         expense_items = [{"name": r["category"] or "未分類", "value": -r["s"]} for r in cats]
@@ -320,19 +341,27 @@ def transactions(q, msg=""):
         f'<option{" selected" if v == cur else ""}>{h(v)}</option>' for v in vals) + "</select>"
     name_jp = {"account": "口座", "category": "カテゴリ"}
     back = h(urlencode({k: v[0] for k, v in q.items()}))
+    datalist = '<datalist id="catlist">' + "".join(f'<option value="{h(c)}">' for c in catall) + "</datalist>"
     trs = ""
     for r in rows:
-        co = "".join(f'<option{" selected" if c == r["category"] else ""}>{h(c)}</option>' for c in catall)
+        cur = h(r["category"] or "")
         trs += (f'<tr><td>{r["date"]}</td><td>{h(r["account"])}</td><td>{h(r["description"])}</td>'
                 f'<td class="n {cls(r["amount"])}">{yen(r["amount"])}</td>'
-                f'<td><form class="inline" method="post" action="/category"><input type="hidden" name="id" value="{r["id"]}">'
-                f'<input type="hidden" name="back" value="{back}"><select name="category" onchange="this.form.submit()">{co}</select> '
-                f'<label title="同じ摘要の明細すべてに適用"><input type="checkbox" name="all" value="1">同摘要も</label></form></td></tr>')
+                f'<td><form class="inline" method="post" action="/category">'
+                f'<input type="hidden" name="id" value="{r["id"]}">'
+                f'<input type="hidden" name="back" value="{back}">'
+                f'<input name="category" list="catlist" value="{cur}" size="10" '
+                f'placeholder="自由入力可" title="候補から選ぶか、任意の名前を入力してEnter">'
+                f'<button type="submit">更新</button> '
+                f'<label title="同じ摘要の明細すべてに適用"><input type="checkbox" name="all" value="1">同摘要も</label>'
+                f'</form></td></tr>')
     total = sum(r["amount"] for r in rows)
     body = f"""<div class="card"><form class="filters" method="get">
 <input type="month" name="month" value="{h(g('month'))}">{sel(g('account'), accts, 'account')}{sel(g('category'), catall, 'category')}
 <input name="q" placeholder="摘要を検索" value="{h(g('q'))}"><button>絞り込み</button> <a href="/transactions">クリア</a></form>
+{datalist}
 <p>{len(rows)}件 / 合計 <b class="{cls(total)}">{yen(total)}</b> 円（最大500件表示）</p>
+<p style="font-size:13px;color:#666">カテゴリは候補から選ぶか、任意の名前を入力して「更新」できます。候補の追加・変更は <code>categories.toml</code> を編集してください。</p>
 <table><tr><th>日付</th><th>口座</th><th>摘要</th><th class="n">金額</th><th>カテゴリ</th></tr>{trs}</table></div>"""
     return page("明細", body, msg)
 
@@ -436,6 +465,11 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--db", default=CFG["db"]); ap.add_argument("--profiles", default="profiles")
     ap.add_argument("--rules", default="rules.toml")
+    ap.add_argument("--categories", default="categories.toml", help="category list file")
     ap.add_argument("--host", default="127.0.0.1", help="bind address (default: 127.0.0.1, use 0.0.0.0 for LAN)")
     ap.add_argument("--port", type=int, default=8000)
-    a = ap.parse_args(); CFG.update(db=a.db, profiles=a.profiles, rules=a.rules); serve(host=a.host, port=a.port)
+    a = ap.parse_args()
+    CFG.update(db=a.db, profiles=a.profiles, rules=a.rules, categories=a.categories)
+    _c = load_categories(a.categories)
+    CATS, NEUTRAL_CATS = _c["all"], _c["neutral"]
+    serve(host=a.host, port=a.port)

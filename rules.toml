@@ -17,3 +17,37 @@ category = "住居"
 [[rule]]
 keyword = "AMAZON"
 category = "通販"
+
+[[rule]]
+keyword = "賞与"
+category = "賞与"
+[[rule]]
+keyword = "ボーナス"
+category = "賞与"
+[[rule]]
+keyword = "配当"
+category = "配当"
+[[rule]]
+keyword = "利息"
+category = "利息"
+[[rule]]
+keyword = "受取利息"
+category = "利息"
+
+# 口座間移動など（収入・支出に含めない）
+[[rule]]
+keyword = "資金移動"
+category = "振替"
+[[rule]]
+keyword = "他口座"
+category = "振替"
+[[rule]]
+keyword = "自己振替"
+category = "振替"
+[[rule]]
+keyword = "振替入金"
+category = "振替"
+[[rule]]
+keyword = "振替出金"
+category = "振替"
+

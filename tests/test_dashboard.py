@@ -62,5 +62,42 @@ class DashboardTest(unittest.TestCase):
         self.assertIn("aria-label=\"資産推移\"", html)
 
 
+    def test_neutral_category_excluded_from_income_expense(self):
+        con = connect(self.db_path)
+        con.execute(
+            "INSERT INTO transactions(uid,account,date,description,amount,category) "
+            "VALUES(?,?,?,?,?,?)",
+            ("xfer", "bank", "2024-01-20", "他口座へ", -3000, "振替"),
+        )
+        con.execute(
+            "INSERT INTO transactions(uid,account,date,description,amount,category) "
+            "VALUES(?,?,?,?,?,?)",
+            ("xfer2", "bank", "2024-01-21", "他口座から", 3000, "振替"),
+        )
+        con.commit()
+        con.close()
+        html = web.dashboard({"period": ["month"], "year": ["2024"], "month": ["2024-01"]})
+        self.assertIn("食費", html)
+        self.assertIn(">2024-01<", html)
+        self.assertNotIn(">振替<", html)
+
+    def test_default_categories_include_bonus_and_dividend(self):
+        self.assertIn("賞与", web.CATS)
+        self.assertIn("配当", web.CATS)
+        self.assertIn("振替", web.CATS)
+
+    def test_load_categories_from_custom_file(self):
+        from kakeibo.categorize import load_categories
+        path = Path(self.tmp.name) / "cats.toml"
+        path.write_text(
+            'expense = ["おやつ"]\nincome = ["臨時収入"]\nneutral = ["内部振替"]\n',
+            encoding="utf-8",
+        )
+        c = load_categories(path)
+        self.assertEqual(c["expense"], ["おやつ"])
+        self.assertEqual(c["income"], ["臨時収入"])
+        self.assertEqual(c["neutral"], frozenset({"内部振替"}))
+        self.assertEqual(c["all"], ["おやつ", "臨時収入", "内部振替"])
+
 if __name__ == "__main__":
     unittest.main()
