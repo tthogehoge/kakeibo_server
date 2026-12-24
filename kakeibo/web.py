@@ -1,6 +1,6 @@
 """標準ライブラリのみのWeb UI。  python -m kakeibo.web  → http://127.0.0.1:8000"""
 from __future__ import annotations
-import argparse, tempfile, os
+import argparse, tempfile, os, math
 from email import message_from_bytes
 from email.policy import HTTP
 from html import escape as h
@@ -11,7 +11,7 @@ from .parse import parse_file
 from .db import connect, insert_many
 from .categorize import load_rules, make_categorizer
 
-CFG = {"db": "kakeibo.db", "profiles": "profiles", "rules": "rules.toml"}
+CFG = {"db": os.environ.get("KAKEIBO_DB", "kakeibo.db"), "profiles": "profiles", "rules": "rules.toml"}
 CATS = ["食費", "住居", "光熱費", "通信費", "交通費", "日用品", "通販", "医療", "娯楽", "給与", "未分類", "収入(未分類)"]
 
 CSS = """
@@ -27,6 +27,15 @@ input,select,button{font:inherit;padding:5px 8px}button{cursor:pointer}
 form.inline{display:inline}.filters{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px}
 .msg{background:#e8f5e9;border:1px solid #a5d6a7;padding:8px 12px;border-radius:6px;margin-bottom:12px;white-space:pre-line}
 .err{background:#fdecea;border-color:#f5c6cb}
+.pie-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:16px}
+.pie-card{text-align:center}.pie-card svg{max-width:220px;width:100%;height:auto}
+.pie-legend{width:100%;max-width:360px;margin:10px auto 0}
+.pie-legend td:last-child{text-align:right}
+.pie-dot{display:inline-block;width:10px;height:10px;border-radius:50%;margin-right:6px}
+.pie-slice{cursor:pointer}
+.pie-tooltip{position:fixed;z-index:1000;display:none;pointer-events:none;background:#222;color:#fff;padding:7px 10px;border-radius:5px;font-size:13px;line-height:1.5;box-shadow:0 2px 8px #0004;white-space:pre-line}
+.asset-chart{width:100%;overflow-x:auto}.asset-chart svg{max-width:100%;height:auto;min-width:520px}
+.asset-summary{display:flex;gap:24px;flex-wrap:wrap;margin:10px 0}.asset-summary strong{font-size:18px}
 """
 
 
@@ -39,23 +48,156 @@ def page(title, body, msg="", err=False):
     return f"""<!doctype html><html lang="ja"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>{h(title)} - 家計簿</title><style>{CSS}</style>
 <header><b>家計簿</b><a href="/">ダッシュボード</a><a href="/transactions">明細</a><a href="/import">取り込み</a></header>
-<main>{m}{body}</main></html>"""
+<main>{m}{body}</main><div id="pie-tooltip" class="pie-tooltip"></div>
+<script>
+const pieTooltip=document.getElementById("pie-tooltip");
+document.addEventListener("mouseover",e=>{{const el=e.target.closest(".pie-slice");if(!el)return;pieTooltip.textContent=el.dataset.tooltip;pieTooltip.style.display="block"}});
+document.addEventListener("mousemove",e=>{{if(pieTooltip.style.display==="none")return;pieTooltip.style.left=(e.clientX+12)+"px";pieTooltip.style.top=(e.clientY+12)+"px"}});
+document.addEventListener("mouseout",e=>{{if(e.target.closest(".pie-slice"))pieTooltip.style.display="none"}});
+</script></html>"""
 
 
 def bar_chart(rows):
-    """月別 収入(緑)/支出(赤) の簡易SVG棒グラフ"""
+    """年別または月別の収入(緑)/支出(赤)を簡易SVG棒グラフで表示"""
     if not rows: return "<p>データがありません。</p>"
     mx = max(max(r["inc"] or 0, -(r["exp"] or 0)) for r in rows) or 1
     w, hh, bw = 60 * len(rows) + 40, 220, 18
-    s = [f'<svg width="{w}" height="{hh + 30}" role="img">']
+    chart = '<div style="overflow-x:auto">'
+    s = [chart, f'<svg width="{w}" height="{hh + 30}" role="img">']
     for i, r in enumerate(rows):
         x = 30 + i * 60
         ih = (r["inc"] or 0) / mx * hh; eh = -(r["exp"] or 0) / mx * hh
         s.append(f'<rect x="{x}" y="{hh - ih}" width="{bw}" height="{ih}" fill="#2e9d57"><title>収入 {yen(r["inc"] or 0)}</title></rect>')
         s.append(f'<rect x="{x + bw + 2}" y="{hh - eh}" width="{bw}" height="{eh}" fill="#d9534f"><title>支出 {yen(-(r["exp"] or 0))}</title></rect>')
-        s.append(f'<text x="{x + bw}" y="{hh + 16}" font-size="11" text-anchor="middle">{r["m"][2:]}</text>')
-    s.append(f'<line x1="20" y1="{hh}" x2="{w}" y2="{hh}" stroke="#999"/></svg>')
+        label = r["m"] if len(r["m"]) == 4 else r["m"][5:]
+        s.append(f'<text x="{x + bw}" y="{hh + 16}" font-size="11" text-anchor="middle">{label}</text>')
+    s.append(f'<line x1="20" y1="{hh}" x2="{w}" y2="{hh}" stroke="#999"/></svg></div>')
     return "".join(s)
+
+
+def pie_chart(items, month):
+    """カテゴリ別の金額を円グラフと凡例で表示する。"""
+    if not items:
+        return "<p>データがありません。</p>"
+    colors = ["#2e9d57", "#4c78a8", "#f2cf5b", "#e45756", "#72b7b2",
+              "#b279a2", "#ff9da6", "#9d755d", "#bab0ac", "#54a24b"]
+    total = sum(item["value"] for item in items)
+    if total <= 0:
+        return "<p>データがありません。</p>"
+
+    segments = []
+    legend = []
+    angle = -90
+    for i, item in enumerate(items):
+        value = item["value"]
+        share = value / total
+        end_angle = angle + share * 360
+        color = colors[i % len(colors)]
+        tooltip = h(f'{item["name"]}\n{yen(value)}円\n比率 {share * 100:.1f}%')
+        if len(items) == 1:
+            segments.append(
+                f'<circle class="pie-slice" cx="100" cy="100" r="80" fill="{color}" '
+                f'data-tooltip="{tooltip}"><title>{tooltip}</title></circle>'
+            )
+        else:
+            start_x = 100 + 80 * math.cos(math.radians(angle))
+            start_y = 100 + 80 * math.sin(math.radians(angle))
+            end_x = 100 + 80 * math.cos(math.radians(end_angle))
+            end_y = 100 + 80 * math.sin(math.radians(end_angle))
+            large_arc = 1 if end_angle - angle > 180 else 0
+            segments.append(
+                f'<path class="pie-slice" data-tooltip="{tooltip}" d="M 100 100 L {start_x:.3f} {start_y:.3f} '
+                f'A 80 80 0 {large_arc} 1 {end_x:.3f} {end_y:.3f} Z" fill="{color}">'
+                f'<title>{h(item["name"])}: {yen(value)}円</title></path>'
+            )
+        legend.append(
+            f'<tr><td><span class="pie-dot" style="background:{color}"></span>'
+            f'<a href="/transactions?month={h(month)}&category={urlencode({"category": item["name"]})[9:]}">'
+            f'{h(item["name"])}</a></td>'
+            f'<td>{yen(value)}円</td><td>{share * 100:.1f}%</td></tr>'
+        )
+        angle = end_angle
+
+    return (f'<svg viewBox="0 0 200 200" role="img" aria-label="カテゴリ別円グラフ">'
+            f'{"".join(segments)}</svg>'
+            f'<table class="pie-legend"><tr><th>カテゴリ</th><th>金額</th><th>比率</th></tr>'
+            f'{"".join(legend)}</table>')
+
+
+def asset_trend(con, period, selected_year):
+    """口座残高を優先し、残高未登録の口座は取引累計で資産推移を計算する。"""
+    txs = con.execute(
+        "SELECT account,date,amount,balance FROM transactions ORDER BY date,id"
+    ).fetchall()
+    if not txs:
+        return []
+
+    if period == "month":
+        labels = [f"{selected_year}-{month:02d}" for month in range(1, 13)]
+    else:
+        labels = sorted({r["date"][:4] for r in txs})
+
+    accounts = sorted({r["account"] for r in txs})
+    trend = []
+    for label in labels:
+        end = f"{label}-31" if len(label) == 7 else f"{label}-12-31"
+        asset = 0
+        for account in accounts:
+            account_rows = [r for r in txs if r["account"] == account and r["date"] <= end]
+            balance_rows = [r for r in account_rows if r["balance"] is not None]
+            if balance_rows:
+                asset += balance_rows[-1]["balance"]
+            else:
+                asset += sum(r["amount"] for r in account_rows)
+        trend.append({"label": label, "value": asset})
+    return trend
+
+
+def asset_chart(rows):
+    if not rows:
+        return "<p>データがありません。</p>"
+
+    values = [r["value"] for r in rows]
+    mn = min(min(values), 0)
+    mx = max(max(values), 0)
+    if mn == mx:
+        mn -= 1
+        mx += 1
+    w, height = max(520, 70 * len(rows) + 80), 240
+    left, right, top, bottom = 80, w - 30, 20, 45
+    chart_h = height - top - bottom
+
+    def x_pos(i):
+        if len(rows) == 1:
+            return left
+        return left + i * (right - left) / (len(rows) - 1)
+
+    def y_pos(value):
+        return top + (mx - value) / (mx - mn) * chart_h
+
+    points = " ".join(f"{x_pos(i):.1f},{y_pos(r['value']):.1f}" for i, r in enumerate(rows))
+    circles = []
+    labels = []
+    for i, r in enumerate(rows):
+        x, y = x_pos(i), y_pos(r["value"])
+        label = r["label"][-2:] if "-" in r["label"] else r["label"]
+        tooltip = h(f'{r["label"]}\n資産残高 {yen(r["value"])}円')
+        circles.append(
+            f'<circle class="pie-slice" cx="{x:.1f}" cy="{y:.1f}" r="5" '
+            f'fill="#4c78a8" data-tooltip="{tooltip}"><title>{tooltip}</title></circle>'
+        )
+        labels.append(
+            f'<text x="{x:.1f}" y="{height - 16}" text-anchor="middle" font-size="11">{h(label)}</text>'
+        )
+
+    zero_y = y_pos(0)
+    return (
+        f'<div class="asset-chart"><svg viewBox="0 0 {w} {height}" role="img" aria-label="資産推移">'
+        f'<line x1="{left}" y1="{zero_y:.1f}" x2="{right}" y2="{zero_y:.1f}" stroke="#bbb"/>'
+        f'<polyline points="{points}" fill="none" stroke="#4c78a8" stroke-width="3"/>'
+        f'{"".join(circles)}{"".join(labels)}'
+        f'</svg></div>'
+    )
 
 
 def dashboard(q):
@@ -63,20 +205,103 @@ def dashboard(q):
     months = con.execute("SELECT substr(date,1,7) m, SUM(CASE WHEN amount>0 THEN amount END) inc,"
                          " SUM(CASE WHEN amount<0 THEN amount END) exp, SUM(amount) net"
                          " FROM transactions GROUP BY m ORDER BY m").fetchall()
-    sel = q.get("month", [months[-1]["m"] if months else ""])[0]
-    cats = con.execute("SELECT category, SUM(amount) s FROM transactions WHERE amount<0 AND substr(date,1,7)=?"
-                       " GROUP BY category ORDER BY s", (sel,)).fetchall()
+    years = sorted({m["m"][:4] for m in months})
+    period = q.get("period", ["year"])[0]
+    if period not in ("year", "month"):
+        period = "year"
+
+    selected_year = q.get("year", [years[-1] if years else ""])[0]
+    if selected_year not in years:
+        selected_year = years[-1] if years else ""
+
+    if period == "year":
+        rows = con.execute("SELECT substr(date,1,4) m, SUM(CASE WHEN amount>0 THEN amount END) inc,"
+                           " SUM(CASE WHEN amount<0 THEN amount END) exp, SUM(amount) net"
+                           " FROM transactions GROUP BY m ORDER BY m").fetchall()
+        table_label = "年"
+        category_where = "substr(date,1,4)=?"
+        category_args = (selected_year,) if selected_year else ("",)
+        category_scope = f"{selected_year}年" if selected_year else "年"
+        category_filter = f"year={selected_year}" if selected_year else ""
+    else:
+        month_map = {m["m"]: m for m in months if m["m"].startswith(selected_year + "-")}
+        rows = []
+        for month_number in range(1, 13):
+            month = f"{selected_year}-{month_number:02d}"
+            m = month_map.get(month)
+            rows.append({"m": month, "inc": m["inc"] if m else 0,
+                         "exp": m["exp"] if m else 0, "net": m["net"] if m else 0})
+        table_label = "月"
+        sel = q.get("month", [months[-1]["m"] if months else ""])[0]
+        if not sel.startswith(selected_year + "-"):
+            sel = f"{selected_year}-12" if selected_year else ""
+        category_where = "substr(date,1,7)=?"
+        category_args = (sel,)
+        category_scope = sel
+        category_filter = f"month={sel}"
+
+    cat_sql = (f"SELECT category, SUM(amount) s FROM transactions WHERE amount<0"
+               f"{' AND ' + category_where if selected_year else ''}"
+               " GROUP BY category ORDER BY s")
+    cats = con.execute(cat_sql, category_args if selected_year else ()).fetchall()
     tot = -sum(c["s"] for c in cats) or 1
-    opts = "".join(f'<option value="{m["m"]}"{" selected" if m["m"] == sel else ""}>{m["m"]}</option>' for m in reversed(months))
-    trs = "".join(f'<tr><td><a href="/transactions?month={r["m"]}">{r["m"]}</a></td><td class="n pos">{yen(r["inc"] or 0)}</td>'
-                  f'<td class="n neg">{yen(r["exp"] or 0)}</td><td class="n {cls(r["net"])}">{yen(r["net"])}</td></tr>' for r in reversed(months))
-    crow = "".join(f'<tr><td><a href="/transactions?month={sel}&category={h(c["category"] or "")}">{h(c["category"] or "")}</a></td>'
+    income_items = []
+    expense_items = []
+    if period == "month" and selected_year:
+        income_rows = con.execute(
+            "SELECT category, SUM(amount) s FROM transactions "
+            "WHERE amount>0 AND substr(date,1,7)=? GROUP BY category ORDER BY s DESC",
+            (sel,),
+        ).fetchall()
+        income_items = [{"name": r["category"] or "未分類", "value": r["s"]} for r in income_rows]
+        expense_items = [{"name": r["category"] or "未分類", "value": -r["s"]} for r in cats]
+
+    asset_rows = asset_trend(con, period, selected_year)
+    asset_current = asset_rows[-1]["value"] if asset_rows else 0
+    asset_previous = asset_rows[-2]["value"] if len(asset_rows) > 1 else 0
+    asset_change = asset_current - asset_previous
+    year_opts = "".join(f'<option value="{year}"{" selected" if year == selected_year else ""}>{year}年</option>' for year in reversed(years))
+    month_opts = "".join(f'<option value="{selected_year}-{month_number:02d}"'
+                         f'{" selected" if f"{selected_year}-{month_number:02d}" == category_args[0] else ""}'
+                         f'>{month_number}月</option>' for month_number in range(1, 13)) if period == "month" else ""
+    period_opts = "".join(
+        f'<option value="{value}"{" selected" if value == period else ""}>{label}</option>'
+        for value, label in (("year", "年別"), ("month", "月別"))
+    )
+    control = f'<form class="filters" method="get">'
+    control += f'<select name="period" onchange="this.form.submit()">{period_opts}</select>'
+    control += f'<select name="year" onchange="this.form.submit()">{year_opts}</select>' if selected_year else ""
+    control += f'<select name="month" onchange="this.form.submit()">{month_opts}</select>' if period == "month" else ""
+    control += '</form>'
+
+    trs = ""
+    for r in reversed(rows):
+        link = f"/transactions?month={r['m']}" if table_label == "月" else f"/?period=month&year={r['m']}"
+        trs += f'<tr><td><a href="{link}">{r["m"]}</a></td><td class="n pos">{yen(r["inc"] or 0)}</td>' \
+               f'<td class="n neg">{yen(r["exp"] or 0)}</td><td class="n {cls(r["net"])}">{yen(r["net"])}</td></tr>'
+    crow = "".join(f'<tr><td><a href="/transactions?{category_filter}&{urlencode({"category": c["category"] or ""})}">'
+                   f'{h(c["category"] or "")}</a></td>'
                    f'<td class="n neg">{yen(c["s"])}</td><td style="width:45%"><div style="background:#d9534f;height:10px;width:{-c["s"] / tot * 100:.1f}%"></div></td>'
                    f'<td class="n">{-c["s"] / tot * 100:.1f}%</td></tr>' for c in cats)
-    body = f"""<div class="card"><h3>月別収支</h3>{bar_chart(months)}
-<table><tr><th>月</th><th class="n">収入</th><th class="n">支出</th><th class="n">差引</th></tr>{trs}</table></div>
-<div class="card"><h3>カテゴリ別支出</h3><form class="filters"><select name="month" onchange="this.form.submit()">{opts}</select></form>
+    breakdown = ""
+    if period == "month" and selected_year:
+        breakdown = f"""<div class="card"><h3>{h(sel)} の収入・支出内訳</h3>
+<div class="pie-grid">
+<div class="pie-card"><h4>収入内訳</h4>{pie_chart(income_items, sel)}</div>
+<div class="pie-card"><h4>支出内訳</h4>{pie_chart(expense_items, sel)}</div>
+</div></div>"""
+    asset_scope = f"{selected_year}年" if period == "month" and selected_year else "全期間"
+    asset_section = f"""<div class="card"><h3>資産推移（{asset_scope}）</h3>
+<div class="asset-summary"><span>最新資産 <strong class="{cls(asset_current)}">{yen(asset_current)}円</strong></span>
+<span>前期間比 <strong class="{cls(asset_change)}">{'+' if asset_change > 0 else ''}{yen(asset_change)}円</strong></span></div>
+{asset_chart(asset_rows)}</div>"""
+    body = f"""<div class="card"><h3>{"年別収支" if period == "year" else f"{selected_year}年 月別収支"}</h3>{control}{bar_chart(rows)}
+<table><tr><th>{table_label}</th><th class="n">収入</th><th class="n">支出</th><th class="n">差引</th></tr>{trs}</table></div>
+{breakdown}
+{asset_section}
+<div class="card"><h3>カテゴリ別支出（{category_scope}）</h3>
 <table>{crow or "<tr><td>データなし</td></tr>"}</table></div>"""
+    con.close()
     return page("ダッシュボード", body)
 
 
@@ -84,7 +309,8 @@ def transactions(q, msg=""):
     con = connect(CFG["db"])
     g = lambda k: q.get(k, [""])[0]
     sql, args = "SELECT * FROM transactions WHERE 1=1", []
-    for k, col in (("month", "substr(date,1,7)"), ("account", "account"), ("category", "category")):
+    for k, col in (("month", "substr(date,1,7)"), ("year", "substr(date,1,4)"),
+                   ("account", "account"), ("category", "category")):
         if g(k): sql += f" AND {col}=?"; args.append(g(k))
     if g("q"): sql += " AND description LIKE ?"; args.append(f"%{g('q')}%")
     rows = con.execute(sql + " ORDER BY date DESC, id DESC LIMIT 500", args).fetchall()
@@ -208,6 +434,6 @@ def serve(host="127.0.0.1", port=8000):
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
-    ap.add_argument("--db", default="kakeibo.db"); ap.add_argument("--profiles", default="profiles")
+    ap.add_argument("--db", default=CFG["db"]); ap.add_argument("--profiles", default="profiles")
     ap.add_argument("--rules", default="rules.toml"); ap.add_argument("--port", type=int, default=8000)
     a = ap.parse_args(); CFG.update(db=a.db, profiles=a.profiles, rules=a.rules); serve(port=a.port)

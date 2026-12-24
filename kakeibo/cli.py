@@ -1,5 +1,5 @@
 from __future__ import annotations
-import argparse, sys
+import argparse, os, sys
 from pathlib import Path
 from .profile import load_profiles
 from .parse import parse_file
@@ -45,7 +45,7 @@ def cmd_summary(a):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="kakeibo")
-    ap.add_argument("--db", default="kakeibo.db")
+    ap.add_argument("--db", default=os.environ.get("KAKEIBO_DB", "kakeibo.db"))
     ap.add_argument("--profiles", default="profiles")
     ap.add_argument("--rules", default="rules.toml")
     sp = ap.add_subparsers(required=True)
