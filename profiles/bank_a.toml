@@ -1,0 +1,11 @@
+# 例: 入金・出金が別列、Shift-JIS、見出し行が先頭
+name = "A銀行 普通預金"
+account = "A銀行"
+encoding = "cp932"
+header_row = 0
+date_format = "%Y/%m/%d"
+date = "日付"
+description = ["摘要", "内容"]   # 複数列は結合される
+deposit = "お預り金額"
+withdrawal = "お支払金額"
+balance = "残高"

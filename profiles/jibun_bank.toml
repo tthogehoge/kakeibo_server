@@ -1,0 +1,11 @@
+# auじぶん銀行 普通預金 (先頭2行が口座・期間情報、3行目が見出し)
+name = "じぶん銀行"
+account = "じぶん銀行"
+encoding = "cp932"        # 文字化け・エラーの場合は "utf-8-sig"
+header_row = 2
+date_format = "%Y年%m月%d日"
+date = "年月日"
+description = ["お取引内容", "メモ"]
+withdrawal = "出金"
+deposit = "入金"
+balance = "残高"

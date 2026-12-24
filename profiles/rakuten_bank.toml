@@ -1,0 +1,10 @@
+# 楽天銀行 (入出金が符号付き1列)
+name = "楽天銀行"
+account = "楽天銀行"
+encoding = "cp932"        # 文字化け・エラーの場合は "utf-8-sig"
+header_row = 0
+date_format = "%Y%m%d"
+date = "取引日"
+description = "入出金内容"
+amount = "入出金(円)"
+balance = "取引後残高(円)"

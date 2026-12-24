@@ -1,0 +1,11 @@
+# イオン銀行 普通預金
+name = "イオン銀行"
+account = "イオン銀行"
+encoding = "cp932"        # 文字化けする場合は "utf-8-sig" に変更
+header_row = 0
+date_format = "%Y/%m/%d"  # 他の形式(YYYY-MM-DD, YYYYMMDD, YYYY年M月D日)も自動で試します
+date = "日付"
+description = "お取引内容"
+withdrawal = "お引出し"
+deposit = "お預入れ"
+balance = "残高（お借入れはマイナス表示）"

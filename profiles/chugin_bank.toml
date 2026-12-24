@@ -1,0 +1,11 @@
+# 中国銀行 CSV (UTF-8)
+name = "中国銀行 CSV"
+account = "中国銀行"
+encoding = "utf-8-sig"
+header_row = 0
+date_format = "%Y/%m/%d"
+date = "日付"
+description = "お取扱い内容"
+withdrawal = "お支払金額"
+deposit = "お預り金額"
+balance = "差引残高"

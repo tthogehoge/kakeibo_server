@@ -1,0 +1,10 @@
+# 例: クレカ。見出しなし(列番号指定)、利用額が正の数 => 出金扱い(-1)、和暦
+name = "Cカード"
+account = "Cカード"
+encoding = "cp932"
+header_row = 1        # 1行目はタイトル行
+era = true
+date = 0              # 見出しなしは列番号(0始まり)
+description = 1
+amount = 2
+amount_sign = -1

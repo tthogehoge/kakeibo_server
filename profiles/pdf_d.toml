@@ -1,0 +1,10 @@
+# 例: PDF明細(表がテキスト層にあるもの)。列は番号指定。
+name = "D銀行PDF"
+account = "D銀行"
+type = "pdf"
+date_format = "%Y/%m/%d"
+date = 0
+description = 1
+withdrawal = 2
+deposit = 3
+balance = 4

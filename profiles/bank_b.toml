@@ -1,0 +1,10 @@
+# 例: 先頭に説明行が3行、符号付き1列、UTF-8、日付がYYYYMMDD
+name = "B銀行"
+account = "B銀行"
+encoding = "utf-8-sig"
+header_row = 3
+date_format = "%Y%m%d"
+date = "取引日"
+description = "取引内容"
+amount = "金額"
+balance = "残高"

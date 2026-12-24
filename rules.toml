@@ -1,0 +1,19 @@
+# 上から順に最初に一致したものを採用 (全角半角・大文字小文字は無視)
+[[rule]]
+keyword = "ｾﾌﾞﾝ"
+category = "食費"
+[[rule]]
+keyword = "イオン"
+category = "食費"
+[[rule]]
+keyword = "電気"
+category = "光熱費"
+[[rule]]
+keyword = "給与"
+category = "給与"
+[[rule]]
+keyword = "家賃"
+category = "住居"
+[[rule]]
+keyword = "AMAZON"
+category = "通販"

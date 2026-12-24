@@ -1,0 +1,11 @@
+# SBIネット銀行
+name = "SBIネット銀行"
+account = "SBIネット銀行"
+encoding = "cp932"        # 文字化け・エラーの場合は "utf-8-sig"
+header_row = 0
+date_format = "%Y/%m/%d"
+date = "日付"
+description = ["内容", "メモ"]   # メモが "-" のときは無視されます
+withdrawal = "出金金額(円)"
+deposit = "入金金額(円)"
+balance = "残高(円)"

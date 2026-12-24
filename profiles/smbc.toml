@@ -1,0 +1,11 @@
+# 三井住友銀行 (Olive/SMBC 明細CSV)
+name = "三井住友銀行"
+account = "三井住友銀行"
+encoding = "cp932"        # 文字化け・エラーの場合は "utf-8-sig"
+header_row = 0
+date_format = "%Y/%m/%d"
+date = "年月日"
+description = ["お取り扱い内容", "メモ"]
+withdrawal = "お引出し"
+deposit = "お預入れ"
+balance = "残高"

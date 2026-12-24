@@ -1,0 +1,12 @@
+# 中国銀行 PDF (列順: 日付, お支払金額, お預り金額, お取扱い内容, 差引残高)
+name = "中国銀行 PDF"
+account = "中国銀行"
+type = "pdf"
+date_format = "%Y/%m/%d"
+date = 0
+withdrawal = 1
+deposit = 2
+description = 3
+balance = 4
+# 罫線のない表で読めない場合は下行を有効化
+# pdf_table_settings = { vertical_strategy = "text", horizontal_strategy = "text" }
