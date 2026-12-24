@@ -355,12 +355,10 @@ def transactions(q, msg=""):
     trs = ""
     for r in rows:
         co = "".join(f'<option{" selected" if c == r["category"] else ""}>{h(c)}</option>' for c in catall)
-        # 口座・摘要・毎月の日で検索（開始日/終了日は付けない＝全期間）
-        day = (r["date"] or "")[8:10] if r["date"] else ""
+        # 口座・摘要のみ（毎月の日は空＝基本は日条件なし）
         sq = urlencode({
             "account": r["account"] or "",
             "q": r["description"] or "",
-            "day": day.lstrip("0") or day,
         })
         trs += (f'<tr><td>{r["date"]}</td><td>{h(r["account"])}</td><td>{h(r["description"])}</td>'
                 f'<td class="n {cls(r["amount"])}">{yen(r["amount"])}</td>'
@@ -375,7 +373,7 @@ def transactions(q, msg=""):
 <input type="month" name="month" value="{h(g('month'))}">{sel(g('account'), accts, 'account')}{sel(g('category'), catall, 'category')}
 <input name="q" placeholder="摘要を検索" value="{h(g('q'))}"><button>絞り込み</button> <a href="/transactions">クリア</a></form>
 <p>{len(rows)}件 / 合計 <b class="{cls(total)}">{yen(total)}</b> 円（最大500件表示）</p>
-<p style="font-size:13px;color:#666">「検索」で同口座・同摘要・毎月同日の明細を全期間から開き、ルール登録（例: 毎月25日・この口座・この摘要→給与）ができます。</p>
+<p style="font-size:13px;color:#666">「検索」で同口座・同摘要の明細を全期間から開きます。給与・賞与などは検索画面で「毎月の日」に幅を付けてルール登録できます。</p>
 <table><tr><th>日付</th><th>口座</th><th>摘要</th><th class="n">金額</th><th>カテゴリ</th></tr>{trs}</table></div>"""
     return page("明細", body, msg)
 
@@ -519,7 +517,8 @@ def _search_filters(q):
             v = v[0] if v else ""
         return (v or "").strip()
     date_from, date_to = g("date_from"), g("date_to")
-    account, desc, day = g("account"), g("q"), g("day")
+    account, desc = g("account"), g("q")
+    day_from, day_to = g("day_from"), g("day_to")
     sql, args = "SELECT * FROM transactions WHERE 1=1", []
     if date_from:
         sql += " AND date>=?"; args.append(date_from)
@@ -529,16 +528,28 @@ def _search_filters(q):
         sql += " AND account=?"; args.append(account)
     if desc:
         sql += " AND description LIKE ?"; args.append(f"%{desc}%")
-    if day:
-        try:
-            d = int(day)
-            sql += " AND CAST(substr(date,9,2) AS INTEGER)=?"
-            args.append(d)
-        except ValueError:
-            pass
+    d0 = d1 = None
+    try:
+        if day_from:
+            d0 = int(day_from)
+        if day_to:
+            d1 = int(day_to)
+    except ValueError:
+        d0 = d1 = None
+    if d0 is not None and d1 is None:
+        d1 = d0
+    if d1 is not None and d0 is None:
+        d0 = d1
+    if d0 is not None and d1 is not None:
+        if d0 > d1:
+            d0, d1 = d1, d0
+        sql += " AND CAST(substr(date,9,2) AS INTEGER) BETWEEN ? AND ?"
+        args.extend([d0, d1])
+        day_from, day_to = str(d0), str(d1)
     return sql, args, {
         "date_from": date_from, "date_to": date_to,
-        "account": account, "q": desc, "day": day,
+        "account": account, "q": desc,
+        "day_from": day_from, "day_to": day_to,
     }
 
 
@@ -571,12 +582,15 @@ def search_page(q, msg="", err=False):
 <label>終了日 <input type="date" name="date_to" value="{h(filt["date_to"])}"></label>
 <select name="account">{acct_opts}</select>
 <input name="q" placeholder="摘要（部分一致）" value="{h(filt["q"])}" size="20">
-<label>毎月の日 <input type="number" name="day" min="1" max="31" value="{h(filt["day"])}" style="width:4em"
- title="例: 25 → 毎月25日の明細"></label>
+<label>毎月の日
+<input type="number" name="day_from" min="1" max="31" value="{h(filt["day_from"])}" style="width:3.5em" title="開始（空=条件なし）">
+〜
+<input type="number" name="day_to" min="1" max="31" value="{h(filt["day_to"])}" style="width:3.5em" title="終了（空=開始と同じ）">
+</label>
 <button type="submit">検索</button>
 <a href="/search">クリア</a>
 </form>
-<p style="font-size:13px;color:#666">明細の「検索」から来た場合は口座・摘要・毎月の日が入っています（開始日・終了日は空＝全期間）。</p>
+<p style="font-size:13px;color:#666">明細の「検索」からは口座・摘要のみ入ります（毎月の日は空）。給与・賞与など入金日がずれる場合は「毎月の日」に幅（例: 23〜27）を付けてください。</p>
 </div>"""
 
     if not has_filter:
@@ -593,9 +607,8 @@ def search_page(q, msg="", err=False):
     total = sum(r["amount"] for r in rows) if rows else 0
 
     kw_default = filt["q"]
-    day_default = filt["day"]
-    if not day_default and filt["date_from"] and len(filt["date_from"]) >= 10:
-        day_default = str(int(filt["date_from"][8:10]))
+    df_default = filt["day_from"]
+    dt_default = filt["day_to"]
 
     actions = f"""<div class="card"><h3>検索結果への操作</h3>
 <p style="font-size:13px;color:#666">表示中 {len(rows)} 件（最大500件）。</p>
@@ -608,15 +621,18 @@ def search_page(q, msg="", err=False):
 {hidden}
 <input name="keyword" placeholder="キーワード（摘要に含まれる文字）" value="{h(kw_default)}" required size="20">
 <select name="rule_account">{rule_acct_opts}</select>
-<label>毎月の日 <input type="number" name="rule_day" min="1" max="31" value="{h(day_default)}" style="width:4em"
- placeholder="空=条件なし"></label>
+<label>毎月の日
+<input type="number" name="rule_day_from" min="1" max="31" value="{h(df_default)}" style="width:3.5em" title="空=日条件なし">
+〜
+<input type="number" name="rule_day_to" min="1" max="31" value="{h(dt_default)}" style="width:3.5em" title="空=開始と同じ">
+</label>
 <select name="category" required><option value="">カテゴリを選択</option>{cat_opts}</select>
 <label><input type="checkbox" name="also_apply" value="1" checked> 今の検索結果にも適用</label>
 <button type="submit">ルールとして登録</button>
 </form>
 <p style="font-size:13px;color:#666">
-例: キーワード「給与」・口座「A銀行」・毎月の日「25」・カテゴリ「給与」<br>
-→ 取り込み時、毎月25日かつその口座で摘要に「給与」が含まれる明細に自動適用（rules.toml）。
+例: キーワード「給与」・口座「A銀行」・毎月の日 23〜27・カテゴリ「給与」<br>
+→ 取り込み時、毎月23〜27日かつその口座で摘要に「給与」が含まれる明細に自動適用（rules.toml）。日は空のままでも登録できます。
 </p>
 </div>"""
 
@@ -654,29 +670,38 @@ def do_search_rule(fields):
         return (v[0] if isinstance(v, list) else v or "").strip()
     keyword, cat = one("keyword"), one("category")
     rule_account = one("rule_account")
-    rule_day_s = one("rule_day")
+    rdf, rdt = one("rule_day_from"), one("rule_day_to")
     also = one("also_apply") == "1"
     if not keyword or not cat:
         return search_page(fields, "キーワードとカテゴリを指定してください", True)
-    day = None
-    if rule_day_s:
-        try:
-            day = int(rule_day_s)
-        except ValueError:
-            return search_page(fields, "毎月の日が不正です", True)
+    day_from = day_to = None
     try:
-        add_rule(CFG["rules"], keyword, cat, account=rule_account, day=day)
+        if rdf:
+            day_from = int(rdf)
+        if rdt:
+            day_to = int(rdt)
+    except ValueError:
+        return search_page(fields, "毎月の日が不正です", True)
+    try:
+        add_rule(CFG["rules"], keyword, cat, account=rule_account,
+                 day_from=day_from, day_to=day_to)
     except Exception as e:
         return search_page(fields, f"ルール登録に失敗: {e}", True)
     parts = [f"「{keyword}」→「{cat}」"]
     if rule_account:
         parts.append(f"口座={rule_account}")
-    if day is not None:
-        parts.append(f"毎月{day}日")
+    if day_from is not None or day_to is not None:
+        a = day_from if day_from is not None else day_to
+        b = day_to if day_to is not None else day_from
+        if a == b:
+            parts.append(f"毎月{a}日")
+        else:
+            parts.append(f"毎月{a}〜{b}日")
     msg = "ルールを登録しました: " + " / ".join(parts)
     filt = {
         "date_from": one("date_from"), "date_to": one("date_to"),
-        "account": one("account"), "q": one("q"), "day": one("day"),
+        "account": one("account"), "q": one("q"),
+        "day_from": one("day_from"), "day_to": one("day_to"),
     }
     if also:
         sql, args, _ = _search_filters(fields)

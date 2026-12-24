@@ -1,7 +1,8 @@
 """rules.toml のキーワードで自動分類。上から順に最初に一致したものを採用。
 
-ルールは keyword（必須）に加え、任意で account（口座）と day（毎月の日）を指定できる。
-例: 毎月25日・A銀行・摘要に「給与」→ 給与
+ルールは keyword（必須）に加え、任意で account（口座）と day_from/day_to（毎月の日の幅）を指定できる。
+例: 毎月23〜27日・A銀行・摘要に「給与」→ 給与
+旧形式の day のみ指定も day_from=day_to として読み込む。
 """
 from __future__ import annotations
 import tomllib, unicodedata
@@ -15,13 +16,26 @@ class Rule:
     keyword: str  # NFKC+upper 済み（照合用）
     category: str
     account: str = ""  # 空なら口座条件なし
-    day: int | None = None  # 1-31、None なら日付条件なし
+    day_from: int | None = None  # 1-31
+    day_to: int | None = None  # 1-31
     keyword_raw: str = ""
     account_raw: str = ""
 
 
 def _norm(s: str) -> str:
     return unicodedata.normalize("NFKC", s or "").upper()
+
+
+def _parse_day(v) -> int | None:
+    if v is None or v == "":
+        return None
+    try:
+        d = int(v)
+        if 1 <= d <= 31:
+            return d
+    except (TypeError, ValueError):
+        pass
+    return None
 
 
 def load_rules(path="rules.toml") -> list[Rule]:
@@ -36,19 +50,24 @@ def load_rules(path="rules.toml") -> list[Rule]:
         if not kw or not cat:
             continue
         acc = (r.get("account") or "").strip()
-        day = r.get("day")
-        if day is not None:
-            try:
-                day = int(day)
-                if day < 1 or day > 31:
-                    day = None
-            except (TypeError, ValueError):
-                day = None
+        day_from = _parse_day(r.get("day_from"))
+        day_to = _parse_day(r.get("day_to"))
+        # 旧形式 day=25 → 幅なしの単日
+        legacy = _parse_day(r.get("day"))
+        if legacy is not None and day_from is None and day_to is None:
+            day_from = day_to = legacy
+        if day_from is not None and day_to is None:
+            day_to = day_from
+        if day_to is not None and day_from is None:
+            day_from = day_to
+        if day_from is not None and day_to is not None and day_from > day_to:
+            day_from, day_to = day_to, day_from
         out.append(Rule(
             keyword=_norm(kw),
             category=cat,
             account=_norm(acc) if acc else "",
-            day=day,
+            day_from=day_from,
+            day_to=day_to,
             keyword_raw=kw,
             account_raw=acc,
         ))
@@ -66,8 +85,9 @@ def make_categorizer(rules: list[Rule]):
                 continue
             if rule.account and rule.account != acc:
                 continue
-            if rule.day is not None and day != rule.day:
-                continue
+            if rule.day_from is not None and rule.day_to is not None:
+                if day is None or not (rule.day_from <= day <= rule.day_to):
+                    continue
             return rule.category
         return "未分類" if t.amount < 0 else "収入(未分類)"
     return f
@@ -78,7 +98,8 @@ def add_rule(
     keyword: str,
     category: str,
     account: str = "",
-    day: int | None = None,
+    day_from: int | None = None,
+    day_to: int | None = None,
 ) -> None:
     """rules.toml にルールを1件追記する。"""
     keyword = (keyword or "").strip()
@@ -86,10 +107,20 @@ def add_rule(
     account = (account or "").strip()
     if not keyword or not category:
         raise ValueError("keyword and category required")
-    if day is not None:
-        day = int(day)
-        if day < 1 or day > 31:
-            raise ValueError("day must be 1-31")
+    if day_from is not None:
+        day_from = int(day_from)
+        if day_from < 1 or day_from > 31:
+            raise ValueError("day_from must be 1-31")
+    if day_to is not None:
+        day_to = int(day_to)
+        if day_to < 1 or day_to > 31:
+            raise ValueError("day_to must be 1-31")
+    if day_from is not None and day_to is None:
+        day_to = day_from
+    if day_to is not None and day_from is None:
+        day_from = day_to
+    if day_from is not None and day_to is not None and day_from > day_to:
+        day_from, day_to = day_to, day_from
 
     def esc(s: str) -> str:
         return s.replace("\\", "\\\\").replace('"', '\\"')
@@ -106,8 +137,9 @@ def add_rule(
     ]
     if account:
         lines.append(f'account = "{esc(account)}"')
-    if day is not None:
-        lines.append(f"day = {day}")
+    if day_from is not None and day_to is not None:
+        lines.append(f"day_from = {day_from}")
+        lines.append(f"day_to = {day_to}")
     lines.append("")
     path.write_text(existing + "\n".join(lines), encoding="utf-8")
 

@@ -145,11 +145,12 @@ class DashboardTest(unittest.TestCase):
         self.assertNotIn("date_from=", html)
         self.assertNotIn("date_to=", html)
         self.assertIn("account=A", html)
-        self.assertIn("day=25", html)
+        self.assertNotIn("day=", html)
+        self.assertNotIn("day_from=", html)
 
     def test_search_page_and_rule_with_day_account(self):
         from datetime import date
-        from kakeibo.categorize import load_rules, make_categorizer, add_rule
+        from kakeibo.categorize import load_rules, make_categorizer
         from kakeibo.parse import Tx
         con = connect(self.db_path)
         con.execute(
@@ -160,11 +161,13 @@ class DashboardTest(unittest.TestCase):
         con.execute(
             "INSERT INTO transactions(uid,account,date,description,amount,category) "
             "VALUES(?,?,?,?,?,?)",
-            ("g2", "A銀行", "2024-02-25", "給与振込", 200000, "収入(未分類)"),
+            ("g2", "A銀行", "2024-02-24", "給与振込", 200000, "収入(未分類)"),
         )
         con.commit()
         con.close()
-        html = web.search_page({"account": ["A銀行"], "day": ["25"], "q": ["給与"]})
+        html = web.search_page({
+            "account": ["A銀行"], "day_from": ["23"], "day_to": ["27"], "q": ["給与"],
+        })
         self.assertIn("給与振込", html)
         self.assertIn("ルールとして登録", html)
         rules_path = Path(self.tmp.name) / "rules.toml"
@@ -172,17 +175,21 @@ class DashboardTest(unittest.TestCase):
         web.CFG["rules"] = str(rules_path)
         html = web.do_search_rule({
             "keyword": ["給与"], "category": ["給与"],
-            "rule_account": ["A銀行"], "rule_day": ["25"],
+            "rule_account": ["A銀行"],
+            "rule_day_from": ["23"], "rule_day_to": ["27"],
             "also_apply": ["1"],
-            "account": ["A銀行"], "day": ["25"], "q": ["給与"],
+            "account": ["A銀行"], "day_from": ["23"], "day_to": ["27"], "q": ["給与"],
             "date_from": [""], "date_to": [""],
         })
         self.assertIn("ルールを登録しました", html)
+        self.assertIn("23〜27", html)
         rules = load_rules(rules_path)
         cat = make_categorizer(rules)
         self.assertEqual(cat(Tx(date(2024, 3, 25), "給与振込", 1, None, ""), "A銀行"), "給与")
-        self.assertEqual(cat(Tx(date(2024, 3, 24), "給与振込", 1, None, ""), "A銀行"), "収入(未分類)")
+        self.assertEqual(cat(Tx(date(2024, 3, 23), "給与振込", 1, None, ""), "A銀行"), "給与")
+        self.assertEqual(cat(Tx(date(2024, 3, 22), "給与振込", 1, None, ""), "A銀行"), "収入(未分類)")
         self.assertEqual(cat(Tx(date(2024, 3, 25), "給与振込", 1, None, ""), "B銀行"), "収入(未分類)")
+
 
 if __name__ == "__main__":
     unittest.main()
