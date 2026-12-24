@@ -169,8 +169,10 @@ class DashboardTest(unittest.TestCase):
             "account": ["A銀行"], "day_from": ["23"], "day_to": ["27"], "q": ["給与"],
         })
         self.assertIn("給与振込", html)
-        self.assertIn("ルールとして登録", html)
+        self.assertIn("ルール登録のみ", html)
         self.assertIn("全部にカテゴリを適用", html)
+        self.assertIn("ルールとして登録", html)  # checkbox label
+        self.assertIn('name="also_rule"', html)
         self.assertIn('formaction="/search/rule"', html)
         self.assertIn('formaction="/search/apply"', html)
         # 旧UIの二重カテゴリ・キーワード欄は出ない
@@ -193,6 +195,36 @@ class DashboardTest(unittest.TestCase):
         self.assertEqual(cat(Tx(date(2024, 3, 22), "給与振込", 1, None, ""), "A銀行"), "収入(未分類)")
         self.assertEqual(cat(Tx(date(2024, 3, 25), "給与振込", 1, None, ""), "B銀行"), "収入(未分類)")
 
+
+
+    def test_apply_with_also_rule_registers_and_applies(self):
+        from kakeibo.categorize import load_rules
+        con = connect(self.db_path)
+        con.execute(
+            "INSERT INTO transactions(uid,account,date,description,amount,category) "
+            "VALUES(?,?,?,?,?,?)",
+            ("ar1", "A銀行", "2024-01-25", "給与振込", 200000, "収入(未分類)"),
+        )
+        con.commit()
+        con.close()
+        rules_path = Path(self.tmp.name) / "rules.toml"
+        rules_path.write_text("#\n", encoding="utf-8")
+        web.CFG["rules"] = str(rules_path)
+        html = web.do_search_apply({
+            "category": ["給与"], "also_rule": ["1"],
+            "account": ["A銀行"], "q": ["給与"],
+            "day_from": [""], "day_to": [""], "date_from": [""], "date_to": [""],
+        })
+        self.assertIn("適用しました", html)
+        self.assertIn("ルールを登録しました", html)
+        self.assertRegex(html, r'<option value="給与"[^>]*selected')
+        rules = load_rules(rules_path)
+        self.assertEqual(len(rules), 1)
+        self.assertEqual(rules[0].category, "給与")
+        con = connect(self.db_path)
+        row = con.execute("SELECT category FROM transactions WHERE uid=?", ("ar1",)).fetchone()
+        con.close()
+        self.assertEqual(row[0], "給与")
 
     def test_rules_page_lists_and_reorder(self):
         rules_path = Path(self.tmp.name) / "rules.toml"

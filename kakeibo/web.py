@@ -609,10 +609,10 @@ def search_page(q, msg="", err=False):
         return (v or "").strip()
     edit_index = _gq("edit")
     edit_hidden = f'<input type="hidden" name="edit_index" value="{h(edit_index)}">' if edit_index else ""
-    rule_btn = "ルールを更新" if edit_index else "ルールとして登録"
-    edit_cat = _gq("category") if edit_index else ""
+    rule_btn = "ルールを更新" if edit_index else "ルール登録のみ"
+    selected_cat = _gq("category")
     cat_opts_one = "".join(
-        f'<option value="{h(c)}"{" selected" if c == edit_cat else ""}>{h(c)}</option>' for c in catall
+        f'<option value="{h(c)}"{" selected" if c == selected_cat else ""}>{h(c)}</option>' for c in catall
     )
     # 検索条件の要約（ルールに使われる内容）
     summary_parts = []
@@ -626,17 +626,18 @@ def search_page(q, msg="", err=False):
     summary = "、".join(summary_parts) if summary_parts else "（検索条件なし）"
 
     actions = f"""<div class="card"><h3>検索結果への操作</h3>
-<p style="font-size:13px;color:#666">表示中 {len(rows)} 件（最大500件）。ルールには上の検索条件を使います: {summary}</p>
+<p style="font-size:13px;color:#666">表示中 {len(rows)} 件（最大500件）。ルール条件: {summary}</p>
 <form method="post" action="/search/apply" class="filters">
 {hidden}{edit_hidden}
 <label>カテゴリ
 <select name="category"><option value="">（選択してください）</option>{cat_opts_one}</select>
 </label>
 <button type="submit" formaction="/search/apply">全部にカテゴリを適用</button>
+<label><input type="checkbox" name="also_rule" value="1"> ルールとして登録</label>
 <button type="submit" formaction="/search/rule">{rule_btn}</button>
 </form>
 <p style="font-size:13px;color:#666">
-カテゴリを選んでボタンを押します。「ルール」は検索の摘要・口座・毎月の日をそのまま条件にします。
+適用の隣にチェックを入れると、検索結果への適用とルール登録を同時に行います。「ルール登録のみ」は明細を変えずルールだけ保存します。
 照合は<strong>先勝ち</strong>。管理は <a href="/rules">ルール</a>。
 </p>
 </div>"""
@@ -650,40 +651,46 @@ def search_page(q, msg="", err=False):
     return page("検索", body, msg, err)
 
 
-def do_search_apply(fields):
-    def one(k):
-        v = fields.get(k, [""])
-        return (v[0] if isinstance(v, list) else v or "").strip()
-    cat = one("category")
-    if not cat:
-        return search_page(fields, "カテゴリを選んでください", True)
-    sql, args, filt = _search_filters(fields)
-    if not any(filt.values()):
-        return search_page(fields, "検索条件がありません", True)
-    update_sql = "UPDATE transactions SET category=? WHERE " + sql.split("WHERE ", 1)[1]
-    con = connect(CFG["db"])
-    cur = con.execute(update_sql, [cat] + args)
-    n = cur.rowcount
-    con.commit()
-    con.close()
-    return search_page(filt, f"{n}件に「{cat}」を適用しました")
+def _one_field(fields, k):
+    v = fields.get(k, [""])
+    return (v[0] if isinstance(v, list) else v or "").strip()
 
 
-def do_search_rule(fields):
-    """検索条件（q / account / day_from / day_to）をそのままルールにする。"""
-    def one(k):
-        v = fields.get(k, [""])
-        return (v[0] if isinstance(v, list) else v or "").strip()
-    # 検索欄のデータをそのまま使う
-    keyword = one("q")
-    cat = one("category")
-    rule_account = one("account")
-    rdf, rdt = one("day_from"), one("day_to")
-    edit_index = one("edit_index")
+def _search_page_q(fields, cat="", edit_index=""):
+    """検索結果画面へ戻すためのパラメータ（カテゴリ選択を維持）。"""
+    q = {
+        "date_from": _one_field(fields, "date_from"),
+        "date_to": _one_field(fields, "date_to"),
+        "account": _one_field(fields, "account"),
+        "q": _one_field(fields, "q"),
+        "day_from": _one_field(fields, "day_from"),
+        "day_to": _one_field(fields, "day_to"),
+    }
+    if cat:
+        q["category"] = cat
+    if edit_index:
+        q["edit"] = edit_index
+    return q
+
+
+def _save_rule_from_search(fields):
+    """
+    検索条件からルールを保存。成功時 (True, verb, parts, None)、
+    失敗時 (False, None, None, error_html)。
+    """
+    keyword = _one_field(fields, "q")
+    cat = _one_field(fields, "category")
+    rule_account = _one_field(fields, "account")
+    rdf, rdt = _one_field(fields, "day_from"), _one_field(fields, "day_to")
+    edit_index = _one_field(fields, "edit_index")
     if not cat:
-        return search_page(fields, "カテゴリを選んでください", True)
+        return False, None, None, search_page(fields, "カテゴリを選んでください", True)
     if not keyword:
-        return search_page(fields, "ルールには検索の「摘要」が必要です。上の検索欄にキーワードを入れて再検索してください", True)
+        return False, None, None, search_page(
+            fields,
+            "ルールには検索の「摘要」が必要です。上の検索欄にキーワードを入れて再検索してください",
+            True,
+        )
     day_from = day_to = None
     try:
         if rdf:
@@ -691,7 +698,7 @@ def do_search_rule(fields):
         if rdt:
             day_to = int(rdt)
     except ValueError:
-        return search_page(fields, "毎月の日が不正です", True)
+        return False, None, None, search_page(fields, "毎月の日が不正です", True)
     if day_from is not None and day_to is None:
         day_to = day_from
     if day_to is not None and day_from is None:
@@ -713,7 +720,7 @@ def do_search_rule(fields):
             idx = int(edit_index)
             rules = load_rules(CFG["rules"])
             if idx < 0 or idx >= len(rules):
-                return search_page(fields, "更新対象のルールが見つかりません", True)
+                return False, None, None, search_page(fields, "更新対象のルールが見つかりません", True)
             rules[idx] = new_rule
             save_rules(CFG["rules"], rules)
             verb = "更新"
@@ -722,7 +729,7 @@ def do_search_rule(fields):
                      day_from=day_from, day_to=day_to)
             verb = "登録"
     except Exception as e:
-        return search_page(fields, f"ルール保存に失敗: {e}", True)
+        return False, None, None, search_page(fields, f"ルール保存に失敗: {e}", True)
     parts = [f"「{keyword}」→「{cat}」"]
     if rule_account:
         parts.append(f"口座={rule_account}")
@@ -733,23 +740,42 @@ def do_search_rule(fields):
             parts.append(f"毎月{a}日")
         else:
             parts.append(f"毎月{a}〜{b}日")
+    return True, verb, parts, None
+
+
+def do_search_apply(fields):
+    """検索結果へカテゴリ適用。also_rule があればルールも登録。"""
+    cat = _one_field(fields, "category")
+    if not cat:
+        return search_page(fields, "カテゴリを選んでください", True)
+    sql, args, filt = _search_filters(fields)
+    if not any(filt.values()):
+        return search_page(fields, "検索条件がありません", True)
+    update_sql = "UPDATE transactions SET category=? WHERE " + sql.split("WHERE ", 1)[1]
+    con = connect(CFG["db"])
+    cur = con.execute(update_sql, [cat] + args)
+    n = cur.rowcount
+    con.commit()
+    con.close()
+    msg = f"{n}件に「{cat}」を適用しました"
+    edit_index = _one_field(fields, "edit_index")
+    if _one_field(fields, "also_rule") == "1":
+        ok, verb, parts, err = _save_rule_from_search(fields)
+        if not ok:
+            return err
+        msg += f" / ルールを{verb}しました: " + " / ".join(parts)
+    return search_page(_search_page_q(fields, cat=cat, edit_index=edit_index), msg)
+
+
+def do_search_rule(fields):
+    """ルール登録のみ（明細のカテゴリは変更しない）。"""
+    ok, verb, parts, err = _save_rule_from_search(fields)
+    if not ok:
+        return err
+    cat = _one_field(fields, "category")
+    edit_index = _one_field(fields, "edit_index")
     msg = f"ルールを{verb}しました: " + " / ".join(parts)
-    filt = {
-        "date_from": one("date_from"), "date_to": one("date_to"),
-        "account": one("account"), "q": one("q"),
-        "day_from": one("day_from"), "day_to": one("day_to"),
-    }
-    # ルール登録と同時に検索結果へも適用
-    sql, args, _ = _search_filters(fields)
-    if any(filt.values()):
-        update_sql = "UPDATE transactions SET category=? WHERE " + sql.split("WHERE ", 1)[1]
-        con = connect(CFG["db"])
-        cur = con.execute(update_sql, [cat] + args)
-        n = cur.rowcount
-        con.commit()
-        con.close()
-        msg += f" / 検索結果 {n}件にも適用"
-    return search_page(filt, msg)
+    return search_page(_search_page_q(fields, cat=cat, edit_index=edit_index), msg)
 
 
 def set_category(f):
