@@ -636,7 +636,7 @@ def search_page(q, msg="", err=False):
 <select name="category"><option value="">（選択してください）</option>{cat_opts_one}</select>
 </label>
 <button type="submit" formaction="/search/apply">全部にカテゴリを適用</button>
-<label><input type="checkbox" name="also_rule" value="1"> ルールとして登録</label>
+<label><input type="checkbox" name="also_rule" value="1" checked> ルールとして登録</label>
 <button type="submit" formaction="/search/rule">{rule_btn}</button>
 </form>
 <p style="font-size:13px;color:#666">

@@ -176,6 +176,7 @@ class DashboardTest(unittest.TestCase):
         self.assertIn("全部にカテゴリを適用", html)
         self.assertIn("ルールとして登録", html)  # checkbox label
         self.assertIn('name="also_rule"', html)
+        self.assertIn('also_rule" value="1" checked', html)
         self.assertIn('formaction="/search/rule"', html)
         self.assertIn('formaction="/search/apply"', html)
         # 旧UIの二重カテゴリ・キーワード欄は出ない
