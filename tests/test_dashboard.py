@@ -225,6 +225,30 @@ class DashboardTest(unittest.TestCase):
 
 
 
+
+    def test_apply_succeeds_even_if_rule_needs_keyword(self):
+        """摘要なしでも適用は成功し、カテゴリが付く。ルールは失敗メッセージ。"""
+        con = connect(self.db_path)
+        con.execute(
+            "INSERT INTO transactions(uid,account,date,description,amount,category) "
+            "VALUES(?,?,?,?,?,?)",
+            ("ak1", "A銀行", "2024-01-10", "なにか", -100, ""),
+        )
+        con.commit()
+        con.close()
+        html = web.do_search_apply({
+            "category": ["食費"], "also_rule": ["1"],
+            "account": ["A銀行"], "q": [""],  # 摘要なし → ルール不可
+            "day_from": [""], "day_to": [""], "date_from": [""], "date_to": [""],
+        })
+        self.assertIn("適用しました", html)
+        self.assertIn("ルール登録はできませんでした", html)
+        self.assertRegex(html, r'<option value="食費"[^>]*selected')
+        con = connect(self.db_path)
+        row = con.execute("SELECT category FROM transactions WHERE uid=?", ("ak1",)).fetchone()
+        con.close()
+        self.assertEqual(row[0], "食費")
+
     def test_apply_with_also_rule_registers_and_applies(self):
         from kakeibo.categorize import load_rules
         con = connect(self.db_path)

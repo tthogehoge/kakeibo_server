@@ -569,6 +569,12 @@ def _search_filters(q):
 
 def search_page(q, msg="", err=False):
     """日付・口座・摘要・毎月の日で検索。一括適用とルール登録。"""
+    def _gq(k):
+        v = q.get(k, "")
+        if isinstance(v, list):
+            v = v[0] if v else ""
+        return (v or "").strip()
+
     con = connect(CFG["db"])
     sql, args, filt = _search_filters(q)
     has_filter = any(filt.values())
@@ -581,10 +587,22 @@ def search_page(q, msg="", err=False):
     catall = list(CATS) + sorted(orphans)
     con.close()
 
+    # クエリ明示 > 直近選択。検索フィルタには使わない（適用フォーム用）
+    selected_cat = _gq("category") or LAST_CATEGORY
+
     acct_opts = '<option value="">口座: すべて</option>' + "".join(
         f'<option value="{h(a)}"{" selected" if a == filt["account"] else ""}>{h(a)}</option>' for a in accts
     )
+    # 検索条件の hidden（カテゴリは検索条件ではないので入れない＝select と二重送信を防ぐ）
     hidden = "".join(f'<input type="hidden" name="{k}" value="{h(v)}">' for k, v in filt.items() if v)
+    # 再検索してもカテゴリ選択が残るよう GET フォームにも載せる（結果の絞り込みには使わない）
+    cat_opts_get = (
+        '<option value="">カテゴリ（適用用）</option>'
+        + "".join(
+            f'<option value="{h(c)}"{" selected" if c == selected_cat else ""}>{h(c)}</option>'
+            for c in catall
+        )
+    )
 
     form = f"""<div class="card"><h3>検索</h3>
 <form class="filters" method="get" action="/search">
@@ -597,10 +615,11 @@ def search_page(q, msg="", err=False):
 〜
 <input type="number" name="day_to" min="1" max="31" value="{h(filt["day_to"])}" style="width:3.5em" title="終了（空=開始と同じ）">
 </label>
+<select name="category" title="検索結果の絞り込みには使いません。適用・ルール用の初期値です">{cat_opts_get}</select>
 <button type="submit">検索</button>
 <a href="/search">クリア</a>
 </form>
-<p style="font-size:13px;color:#666">明細の「検索」からは口座・摘要のみ入ります（毎月の日は空）。給与・賞与など入金日がずれる場合は「毎月の日」に幅（例: 23〜27）を付けてください。</p>
+<p style="font-size:13px;color:#666">明細の「検索」からは口座・摘要のみ入ります（毎月の日は空）。カテゴリ欄は結果の絞り込みには使わず、下の適用・ルールの初期値になります。</p>
 </div>"""
 
     if not has_filter:
@@ -616,16 +635,9 @@ def search_page(q, msg="", err=False):
         )
     total = sum(r["amount"] for r in rows) if rows else 0
 
-    def _gq(k):
-        v = q.get(k, "")
-        if isinstance(v, list):
-            v = v[0] if v else ""
-        return (v or "").strip()
     edit_index = _gq("edit")
     edit_hidden = f'<input type="hidden" name="edit_index" value="{h(edit_index)}">' if edit_index else ""
     rule_btn = "ルールを更新" if edit_index else "ルール登録のみ"
-    # クエリにカテゴリが無ければ直近選択を使う
-    selected_cat = _gq("category") or LAST_CATEGORY
     cat_opts_one = "".join(
         f'<option value="{h(c)}"{" selected" if c == selected_cat else ""}>{h(c)}</option>' for c in catall
     )
@@ -775,12 +787,17 @@ def do_search_apply(fields):
     remember_category(cat)
     msg = f"{n}件に「{cat}」を適用しました"
     edit_index = _one_field(fields, "edit_index")
+    err = False
     if _one_field(fields, "also_rule") == "1":
-        ok, verb, parts, err = _save_rule_from_search(fields)
-        if not ok:
-            return err
-        msg += f" / ルールを{verb}しました: " + " / ".join(parts)
-    return search_page(_search_page_q(fields, cat=cat, edit_index=edit_index), msg)
+        ok, verb, parts, err_html = _save_rule_from_search(fields)
+        if ok:
+            msg += f" / ルールを{verb}しました: " + " / ".join(parts)
+        else:
+            # 適用は成功済み。ルールだけ失敗してもカテゴリ適用結果は残す
+            err = True
+            # err_html はフルHTMLなので、メッセージだけ足す
+            msg += " / ルール登録はできませんでした（摘要キーワードが必要です。チェックを外すか摘要を付けて再検索してください）"
+    return search_page(_search_page_q(fields, cat=cat, edit_index=edit_index), msg, err)
 
 
 def do_search_rule(fields):
