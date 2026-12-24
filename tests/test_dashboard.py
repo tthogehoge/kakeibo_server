@@ -170,19 +170,22 @@ class DashboardTest(unittest.TestCase):
         })
         self.assertIn("給与振込", html)
         self.assertIn("ルールとして登録", html)
+        self.assertIn("全部にカテゴリを適用", html)
+        self.assertIn('formaction="/search/rule"', html)
+        self.assertIn('formaction="/search/apply"', html)
+        # 旧UIの二重カテゴリ・キーワード欄は出ない
+        self.assertNotIn('name="keyword"', html)
+        self.assertNotIn("rule_account", html)
         rules_path = Path(self.tmp.name) / "rules.toml"
         rules_path.write_text("#\n", encoding="utf-8")
         web.CFG["rules"] = str(rules_path)
         html = web.do_search_rule({
-            "keyword": ["給与"], "category": ["給与"],
-            "rule_account": ["A銀行"],
-            "rule_day_from": ["23"], "rule_day_to": ["27"],
-            "also_apply": ["1"],
+            "category": ["給与"],
             "account": ["A銀行"], "day_from": ["23"], "day_to": ["27"], "q": ["給与"],
             "date_from": [""], "date_to": [""],
         })
         self.assertIn("ルールを登録しました", html)
-        self.assertIn("23〜27", html)
+        self.assertIn("23", html)
         rules = load_rules(rules_path)
         cat = make_categorizer(rules)
         self.assertEqual(cat(Tx(date(2024, 3, 25), "給与振込", 1, None, ""), "A銀行"), "給与")
@@ -223,9 +226,8 @@ class DashboardTest(unittest.TestCase):
         )
         web.CFG["rules"] = str(rules_path)
         html = web.do_search_rule({
-            "keyword": ["新KW"], "category": ["給与"],
-            "rule_account": [""], "rule_day_from": [""], "rule_day_to": [""],
-            "edit_index": ["0"], "also_apply": [""],
+            "category": ["給与"],
+            "edit_index": ["0"],
             "q": ["新KW"], "account": [""], "day_from": [""], "day_to": [""],
             "date_from": [""], "date_to": [""],
         })

@@ -570,10 +570,6 @@ def search_page(q, msg="", err=False):
     acct_opts = '<option value="">口座: すべて</option>' + "".join(
         f'<option value="{h(a)}"{" selected" if a == filt["account"] else ""}>{h(a)}</option>' for a in accts
     )
-    cat_opts = "".join(f'<option value="{h(c)}">{h(c)}</option>' for c in catall)
-    rule_acct_opts = '<option value="">口座条件なし</option>' + "".join(
-        f'<option value="{h(a)}"{" selected" if a == filt["account"] else ""}>{h(a)}</option>' for a in accts
-    )
     hidden = "".join(f'<input type="hidden" name="{k}" value="{h(v)}">' for k, v in filt.items() if v)
 
     form = f"""<div class="card"><h3>検索</h3>
@@ -606,9 +602,6 @@ def search_page(q, msg="", err=False):
         )
     total = sum(r["amount"] for r in rows) if rows else 0
 
-    kw_default = filt["q"]
-    df_default = filt["day_from"]
-    dt_default = filt["day_to"]
     def _gq(k):
         v = q.get(k, "")
         if isinstance(v, list):
@@ -617,36 +610,34 @@ def search_page(q, msg="", err=False):
     edit_index = _gq("edit")
     edit_hidden = f'<input type="hidden" name="edit_index" value="{h(edit_index)}">' if edit_index else ""
     rule_btn = "ルールを更新" if edit_index else "ルールとして登録"
-    rule_title = f"ルール編集（#{int(edit_index)+1}）" if edit_index.isdigit() else "ルールとして登録"
-    # 編集時はカテゴリ初期選択
     edit_cat = _gq("category") if edit_index else ""
-    cat_opts_rule = "".join(
+    cat_opts_one = "".join(
         f'<option value="{h(c)}"{" selected" if c == edit_cat else ""}>{h(c)}</option>' for c in catall
     )
+    # 検索条件の要約（ルールに使われる内容）
+    summary_parts = []
+    if filt["q"]:
+        summary_parts.append(f"摘要に「{h(filt['q'])}」")
+    if filt["account"]:
+        summary_parts.append(f"口座「{h(filt['account'])}」")
+    if filt["day_from"] or filt["day_to"]:
+        a, b = filt["day_from"] or filt["day_to"], filt["day_to"] or filt["day_from"]
+        summary_parts.append(f"毎月{h(a)}" + (f"〜{h(b)}日" if a != b else "日"))
+    summary = "、".join(summary_parts) if summary_parts else "（検索条件なし）"
 
     actions = f"""<div class="card"><h3>検索結果への操作</h3>
-<p style="font-size:13px;color:#666">表示中 {len(rows)} 件（最大500件）。</p>
-<form method="post" action="/search/apply" class="filters" style="margin-bottom:16px">
-{hidden}
-<select name="category" required><option value="">カテゴリを選択</option>{cat_opts}</select>
-<button type="submit">全部にカテゴリを適用</button>
-</form>
-<form method="post" action="/search/rule" class="filters">
+<p style="font-size:13px;color:#666">表示中 {len(rows)} 件（最大500件）。ルールには上の検索条件を使います: {summary}</p>
+<form method="post" action="/search/apply" class="filters">
 {hidden}{edit_hidden}
-<input name="keyword" placeholder="キーワード（摘要に含まれる文字）" value="{h(kw_default)}" required size="20">
-<select name="rule_account">{rule_acct_opts}</select>
-<label>毎月の日
-<input type="number" name="rule_day_from" min="1" max="31" value="{h(df_default)}" style="width:3.5em" title="空=日条件なし">
-〜
-<input type="number" name="rule_day_to" min="1" max="31" value="{h(dt_default)}" style="width:3.5em" title="空=開始と同じ">
+<label>カテゴリ
+<select name="category"><option value="">（選択してください）</option>{cat_opts_one}</select>
 </label>
-<select name="category" required><option value="">カテゴリを選択</option>{cat_opts_rule}</select>
-<label><input type="checkbox" name="also_apply" value="1" checked> 今の検索結果にも適用</label>
-<button type="submit">{rule_btn}</button>
+<button type="submit" formaction="/search/apply">全部にカテゴリを適用</button>
+<button type="submit" formaction="/search/rule">{rule_btn}</button>
 </form>
-<p style="font-size:13px;color:#666">{rule_title} — 照合は<strong>先勝ち</strong>（上のルール優先）。管理は <a href="/rules">ルール</a> ページ。</p>
 <p style="font-size:13px;color:#666">
-例: キーワード「給与」・口座「A銀行」・毎月の日 23〜27・カテゴリ「給与」 → 取り込み時に自動適用。
+カテゴリを選んでボタンを押します。「ルール」は検索の摘要・口座・毎月の日をそのまま条件にします。
+照合は<strong>先勝ち</strong>。管理は <a href="/rules">ルール</a>。
 </p>
 </div>"""
 
@@ -679,16 +670,20 @@ def do_search_apply(fields):
 
 
 def do_search_rule(fields):
+    """検索条件（q / account / day_from / day_to）をそのままルールにする。"""
     def one(k):
         v = fields.get(k, [""])
         return (v[0] if isinstance(v, list) else v or "").strip()
-    keyword, cat = one("keyword"), one("category")
-    rule_account = one("rule_account")
-    rdf, rdt = one("rule_day_from"), one("rule_day_to")
+    # 検索欄のデータをそのまま使う
+    keyword = one("q")
+    cat = one("category")
+    rule_account = one("account")
+    rdf, rdt = one("day_from"), one("day_to")
     edit_index = one("edit_index")
-    also = one("also_apply") == "1"
-    if not keyword or not cat:
-        return search_page(fields, "キーワードとカテゴリを指定してください", True)
+    if not cat:
+        return search_page(fields, "カテゴリを選んでください", True)
+    if not keyword:
+        return search_page(fields, "ルールには検索の「摘要」が必要です。上の検索欄にキーワードを入れて再検索してください", True)
     day_from = day_to = None
     try:
         if rdf:
@@ -744,16 +739,16 @@ def do_search_rule(fields):
         "account": one("account"), "q": one("q"),
         "day_from": one("day_from"), "day_to": one("day_to"),
     }
-    if also:
-        sql, args, _ = _search_filters(fields)
-        if any(filt.values()):
-            update_sql = "UPDATE transactions SET category=? WHERE " + sql.split("WHERE ", 1)[1]
-            con = connect(CFG["db"])
-            cur = con.execute(update_sql, [cat] + args)
-            n = cur.rowcount
-            con.commit()
-            con.close()
-            msg += f" / 検索結果 {n}件にも適用"
+    # ルール登録と同時に検索結果へも適用
+    sql, args, _ = _search_filters(fields)
+    if any(filt.values()):
+        update_sql = "UPDATE transactions SET category=? WHERE " + sql.split("WHERE ", 1)[1]
+        con = connect(CFG["db"])
+        cur = con.execute(update_sql, [cat] + args)
+        n = cur.rowcount
+        con.commit()
+        con.close()
+        msg += f" / 検索結果 {n}件にも適用"
     return search_page(filt, msg)
 
 
@@ -860,7 +855,9 @@ class H(BaseHTTPRequestHandler):
             elif u.path == "/transactions": self._send(transactions(q))
             elif u.path == "/search": self._send(search_page(q))
             elif u.path == "/categories": self._send(categories_page())
-            elif u.path == "/rules": self._send(rules_page())
+            elif u.path == "/rules":
+                ok = q.get("ok", [""])[0]
+                self._send(rules_page(ok) if ok else rules_page())
             elif u.path == "/import": self._send(import_form())
             else: self._send(page("404", "<p>ページがありません</p>"), 404)
         except Exception as e:
