@@ -55,7 +55,7 @@ def insert_many(con, account: str, txs: list[Tx], categorize, source: str = "") 
             "INSERT OR IGNORE INTO transactions(uid,account,date,description,amount,balance,category,source)"
             " VALUES(?,?,?,?,?,?,?,?)",
             (_uid(account, t, seen[k]), account, t.date.isoformat(), t.description,
-             t.amount, t.balance, categorize(t), source))
+             t.amount, t.balance, categorize(t, account), source))
         if cur.rowcount: added += 1
         else: skipped += 1
     con.commit()

@@ -9,7 +9,7 @@ from urllib.parse import urlparse, parse_qs, urlencode
 from .profile import load_profiles
 from .parse import parse_file
 from .db import connect, insert_many
-from .categorize import load_rules, make_categorizer, load_categories, save_categories
+from .categorize import load_rules, make_categorizer, load_categories, save_categories, add_rule
 
 CFG = {
     "db": os.environ.get("KAKEIBO_DB", "kakeibo.db"),
@@ -63,7 +63,7 @@ def page(title, body, msg="", err=False):
     m = f'<div class="msg{" err" if err else ""}">{h(msg)}</div>' if msg else ""
     return f"""<!doctype html><html lang="ja"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>{h(title)} - 家計簿</title><style>{CSS}</style>
-<header><b>家計簿</b><a href="/">ダッシュボード</a><a href="/transactions">明細</a><a href="/categories">カテゴリ</a><a href="/import">取り込み</a></header>
+<header><b>家計簿</b><a href="/">ダッシュボード</a><a href="/transactions">明細</a><a href="/search">検索</a><a href="/categories">カテゴリ</a><a href="/import">取り込み</a></header>
 <main>{m}{body}</main><div id="pie-tooltip" class="pie-tooltip"></div>
 <script>
 const pieTooltip=document.getElementById("pie-tooltip");
@@ -345,7 +345,6 @@ def transactions(q, msg=""):
     if g("q"): sql += " AND description LIKE ?"; args.append(f"%{g('q')}%")
     rows = con.execute(sql + " ORDER BY date DESC, id DESC LIMIT 500", args).fetchall()
     accts = [r[0] for r in con.execute("SELECT DISTINCT account FROM transactions")]
-    # 定義済みカテゴリ + 明細にだけ残っている旧カテゴリ（選択可能に残す）
     orphans = [r[0] for r in con.execute("SELECT DISTINCT category FROM transactions")
                if r[0] and r[0] not in CATS]
     catall = list(CATS) + sorted(orphans)
@@ -356,20 +355,29 @@ def transactions(q, msg=""):
     trs = ""
     for r in rows:
         co = "".join(f'<option{" selected" if c == r["category"] else ""}>{h(c)}</option>' for c in catall)
+        # この明細の口座・日付・摘要で検索（毎月同日パターンのルール作り用）
+        day = (r["date"] or "")[8:10] if r["date"] else ""
+        sq = urlencode({
+            "account": r["account"] or "",
+            "date_from": r["date"] or "",
+            "date_to": r["date"] or "",
+            "q": r["description"] or "",
+            "day": day.lstrip("0") or day,
+        })
         trs += (f'<tr><td>{r["date"]}</td><td>{h(r["account"])}</td><td>{h(r["description"])}</td>'
                 f'<td class="n {cls(r["amount"])}">{yen(r["amount"])}</td>'
                 f'<td><form class="inline" method="post" action="/category">'
                 f'<input type="hidden" name="id" value="{r["id"]}">'
                 f'<input type="hidden" name="back" value="{back}">'
-                f'<select name="category" onchange="this.form.submit()">{co}</select> '
-                f'<label title="同じ摘要の明細すべてに適用"><input type="checkbox" name="all" value="1">同摘要も</label>'
-                f'</form></td></tr>')
+                f'<select name="category" onchange="this.form.submit()">{co}</select>'
+                f'</form> '
+                f'<a href="/search?{sq}">検索</a></td></tr>')
     total = sum(r["amount"] for r in rows)
     body = f"""<div class="card"><form class="filters" method="get">
 <input type="month" name="month" value="{h(g('month'))}">{sel(g('account'), accts, 'account')}{sel(g('category'), catall, 'category')}
 <input name="q" placeholder="摘要を検索" value="{h(g('q'))}"><button>絞り込み</button> <a href="/transactions">クリア</a></form>
 <p>{len(rows)}件 / 合計 <b class="{cls(total)}">{yen(total)}</b> 円（最大500件表示）</p>
-<p style="font-size:13px;color:#666">カテゴリの追加・削除は <a href="/categories">カテゴリ</a> ページで行います。</p>
+<p style="font-size:13px;color:#666">「検索」で同口座・同日の明細を開き、ルール登録（例: 毎月25日・この口座・この摘要→給与）ができます。</p>
 <table><tr><th>日付</th><th>口座</th><th>摘要</th><th class="n">金額</th><th>カテゴリ</th></tr>{trs}</table></div>"""
     return page("明細", body, msg)
 
@@ -505,14 +513,193 @@ def do_categories(fields):
     return categories_page("不明な操作です", True)
 
 
+def _search_filters(q):
+    """検索条件。q は parse_qs 形式または str 値。"""
+    def g(k):
+        v = q.get(k, "")
+        if isinstance(v, list):
+            v = v[0] if v else ""
+        return (v or "").strip()
+    date_from, date_to = g("date_from"), g("date_to")
+    account, desc, day = g("account"), g("q"), g("day")
+    sql, args = "SELECT * FROM transactions WHERE 1=1", []
+    if date_from:
+        sql += " AND date>=?"; args.append(date_from)
+    if date_to:
+        sql += " AND date<=?"; args.append(date_to)
+    if account:
+        sql += " AND account=?"; args.append(account)
+    if desc:
+        sql += " AND description LIKE ?"; args.append(f"%{desc}%")
+    if day:
+        try:
+            d = int(day)
+            sql += " AND CAST(substr(date,9,2) AS INTEGER)=?"
+            args.append(d)
+        except ValueError:
+            pass
+    return sql, args, {
+        "date_from": date_from, "date_to": date_to,
+        "account": account, "q": desc, "day": day,
+    }
+
+
+def search_page(q, msg="", err=False):
+    """日付・口座・摘要・毎月の日で検索。一括適用とルール登録。"""
+    con = connect(CFG["db"])
+    sql, args, filt = _search_filters(q)
+    has_filter = any(filt.values())
+    rows = []
+    if has_filter:
+        rows = con.execute(sql + " ORDER BY date DESC, id DESC LIMIT 500", args).fetchall()
+    accts = [r[0] for r in con.execute("SELECT DISTINCT account FROM transactions ORDER BY 1")]
+    orphans = [r[0] for r in con.execute("SELECT DISTINCT category FROM transactions")
+               if r[0] and r[0] not in CATS]
+    catall = list(CATS) + sorted(orphans)
+    con.close()
+
+    acct_opts = '<option value="">口座: すべて</option>' + "".join(
+        f'<option value="{h(a)}"{" selected" if a == filt["account"] else ""}>{h(a)}</option>' for a in accts
+    )
+    cat_opts = "".join(f'<option value="{h(c)}">{h(c)}</option>' for c in catall)
+    rule_acct_opts = '<option value="">口座条件なし</option>' + "".join(
+        f'<option value="{h(a)}"{" selected" if a == filt["account"] else ""}>{h(a)}</option>' for a in accts
+    )
+    hidden = "".join(f'<input type="hidden" name="{k}" value="{h(v)}">' for k, v in filt.items() if v)
+
+    form = f"""<div class="card"><h3>検索</h3>
+<form class="filters" method="get" action="/search">
+<label>開始日 <input type="date" name="date_from" value="{h(filt["date_from"])}"></label>
+<label>終了日 <input type="date" name="date_to" value="{h(filt["date_to"])}"></label>
+<select name="account">{acct_opts}</select>
+<input name="q" placeholder="摘要（部分一致）" value="{h(filt["q"])}" size="20">
+<label>毎月の日 <input type="number" name="day" min="1" max="31" value="{h(filt["day"])}" style="width:4em"
+ title="例: 25 → 毎月25日の明細"></label>
+<button type="submit">検索</button>
+<a href="/search">クリア</a>
+</form>
+<p style="font-size:13px;color:#666">明細の「検索」から来た場合は口座・日付・摘要が入っています。
+「毎月の日」を使うと日付範囲を外して同日の過去分もまとめて見られます。</p>
+</div>"""
+
+    if not has_filter:
+        body = form + '<div class="card"><p>条件を指定して「検索」を押してください。</p></div>'
+        return page("検索", body, msg, err)
+
+    trs = ""
+    for r in rows:
+        trs += (
+            f'<tr><td>{r["date"]}</td><td>{h(r["account"])}</td><td>{h(r["description"])}</td>'
+            f'<td class="n {cls(r["amount"])}">{yen(r["amount"])}</td>'
+            f'<td>{h(r["category"] or "")}</td></tr>'
+        )
+    total = sum(r["amount"] for r in rows) if rows else 0
+
+    kw_default = filt["q"]
+    day_default = filt["day"]
+    if not day_default and filt["date_from"] and len(filt["date_from"]) >= 10:
+        day_default = str(int(filt["date_from"][8:10]))
+
+    actions = f"""<div class="card"><h3>検索結果への操作</h3>
+<p style="font-size:13px;color:#666">表示中 {len(rows)} 件（最大500件）。</p>
+<form method="post" action="/search/apply" class="filters" style="margin-bottom:16px">
+{hidden}
+<select name="category" required><option value="">カテゴリを選択</option>{cat_opts}</select>
+<button type="submit">全部にカテゴリを適用</button>
+</form>
+<form method="post" action="/search/rule" class="filters">
+{hidden}
+<input name="keyword" placeholder="キーワード（摘要に含まれる文字）" value="{h(kw_default)}" required size="20">
+<select name="rule_account">{rule_acct_opts}</select>
+<label>毎月の日 <input type="number" name="rule_day" min="1" max="31" value="{h(day_default)}" style="width:4em"
+ placeholder="空=条件なし"></label>
+<select name="category" required><option value="">カテゴリを選択</option>{cat_opts}</select>
+<label><input type="checkbox" name="also_apply" value="1" checked> 今の検索結果にも適用</label>
+<button type="submit">ルールとして登録</button>
+</form>
+<p style="font-size:13px;color:#666">
+例: キーワード「給与」・口座「A銀行」・毎月の日「25」・カテゴリ「給与」<br>
+→ 取り込み時、毎月25日かつその口座で摘要に「給与」が含まれる明細に自動適用（rules.toml）。
+</p>
+</div>"""
+
+    body = form + actions
+    body += f"""<div class="card">
+<p>{len(rows)}件 / 合計 <b class="{cls(total)}">{yen(total)}</b> 円</p>
+<table><tr><th>日付</th><th>口座</th><th>摘要</th><th class="n">金額</th><th>カテゴリ</th></tr>
+{trs or "<tr><td colspan=5>該当なし</td></tr>"}
+</table></div>"""
+    return page("検索", body, msg, err)
+
+
+def do_search_apply(fields):
+    def one(k):
+        v = fields.get(k, [""])
+        return (v[0] if isinstance(v, list) else v or "").strip()
+    cat = one("category")
+    if not cat:
+        return search_page(fields, "カテゴリを選んでください", True)
+    sql, args, filt = _search_filters(fields)
+    if not any(filt.values()):
+        return search_page(fields, "検索条件がありません", True)
+    update_sql = "UPDATE transactions SET category=? WHERE " + sql.split("WHERE ", 1)[1]
+    con = connect(CFG["db"])
+    cur = con.execute(update_sql, [cat] + args)
+    n = cur.rowcount
+    con.commit()
+    con.close()
+    return search_page(filt, f"{n}件に「{cat}」を適用しました")
+
+
+def do_search_rule(fields):
+    def one(k):
+        v = fields.get(k, [""])
+        return (v[0] if isinstance(v, list) else v or "").strip()
+    keyword, cat = one("keyword"), one("category")
+    rule_account = one("rule_account")
+    rule_day_s = one("rule_day")
+    also = one("also_apply") == "1"
+    if not keyword or not cat:
+        return search_page(fields, "キーワードとカテゴリを指定してください", True)
+    day = None
+    if rule_day_s:
+        try:
+            day = int(rule_day_s)
+        except ValueError:
+            return search_page(fields, "毎月の日が不正です", True)
+    try:
+        add_rule(CFG["rules"], keyword, cat, account=rule_account, day=day)
+    except Exception as e:
+        return search_page(fields, f"ルール登録に失敗: {e}", True)
+    parts = [f"「{keyword}」→「{cat}」"]
+    if rule_account:
+        parts.append(f"口座={rule_account}")
+    if day is not None:
+        parts.append(f"毎月{day}日")
+    msg = "ルールを登録しました: " + " / ".join(parts)
+    filt = {
+        "date_from": one("date_from"), "date_to": one("date_to"),
+        "account": one("account"), "q": one("q"), "day": one("day"),
+    }
+    if also:
+        sql, args, _ = _search_filters(fields)
+        if any(filt.values()):
+            update_sql = "UPDATE transactions SET category=? WHERE " + sql.split("WHERE ", 1)[1]
+            con = connect(CFG["db"])
+            cur = con.execute(update_sql, [cat] + args)
+            n = cur.rowcount
+            con.commit()
+            con.close()
+            msg += f" / 検索結果 {n}件にも適用"
+    return search_page(filt, msg)
+
+
 def set_category(f):
     con = connect(CFG["db"])
     cat = f.get("category", "")
-    if f.get("all"):
-        con.execute("UPDATE transactions SET category=? WHERE description=(SELECT description FROM transactions WHERE id=?)", (cat, f["id"]))
-    else:
-        con.execute("UPDATE transactions SET category=? WHERE id=?", (cat, f["id"]))
+    con.execute("UPDATE transactions SET category=? WHERE id=?", (cat, f["id"]))
     con.commit()
+    con.close()
 
 
 class H(BaseHTTPRequestHandler):
@@ -529,6 +716,7 @@ class H(BaseHTTPRequestHandler):
         try:
             if u.path == "/": self._send(dashboard(q))
             elif u.path == "/transactions": self._send(transactions(q))
+            elif u.path == "/search": self._send(search_page(q))
             elif u.path == "/categories": self._send(categories_page())
             elif u.path == "/import": self._send(import_form())
             else: self._send(page("404", "<p>ページがありません</p>"), 404)
@@ -546,6 +734,12 @@ class H(BaseHTTPRequestHandler):
             elif self.path == "/categories":
                 f = parse_qs(body.decode())
                 self._send(do_categories(f))
+            elif self.path == "/search/apply":
+                f = parse_qs(body.decode())
+                self._send(do_search_apply(f))
+            elif self.path == "/search/rule":
+                f = parse_qs(body.decode())
+                self._send(do_search_rule(f))
             else: self._send(page("404", "<p>ページがありません</p>"), 404)
         except Exception as e:
             self._send(page("エラー", "", f"{type(e).__name__}: {e}", True), 500)
