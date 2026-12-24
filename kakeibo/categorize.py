@@ -53,3 +53,25 @@ def load_categories(path="categories.toml") -> dict:
         "all": all_cats,
     }
 
+def save_categories(path, expense, income, neutral) -> None:
+    """categories.toml に書き出す（標準ライブラリのみ）。"""
+    def fmt(items):
+        items = [c for c in items if c]
+        if not items:
+            return "[]"
+        body = "\n".join(f'  "{c}",' for c in items)
+        return "[\n" + body + "\n]"
+
+    neutral_list = list(neutral) if isinstance(neutral, (set, frozenset)) else list(neutral)
+    parts = [
+        "# カテゴリ定義（Webのカテゴリ編集ページからも変更できます）",
+        "# 支出 / 収入 / 振替（収入・支出に含めない）",
+        "",
+        f"expense = {fmt(expense)}",
+        "",
+        f"income = {fmt(income)}",
+        "",
+        f"neutral = {fmt(neutral_list)}",
+        "",
+    ]
+    Path(path).write_text("\n".join(parts), encoding="utf-8")

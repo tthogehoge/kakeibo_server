@@ -9,7 +9,7 @@ from urllib.parse import urlparse, parse_qs, urlencode
 from .profile import load_profiles
 from .parse import parse_file
 from .db import connect, insert_many
-from .categorize import load_rules, make_categorizer, load_categories
+from .categorize import load_rules, make_categorizer, load_categories, save_categories
 
 CFG = {
     "db": os.environ.get("KAKEIBO_DB", "kakeibo.db"),
@@ -20,6 +20,15 @@ CFG = {
 _CATS = load_categories(CFG["categories"])
 CATS = _CATS["all"]
 NEUTRAL_CATS = _CATS["neutral"]
+
+
+def reload_categories():
+    """categories.toml を再読み込みして CATS / NEUTRAL_CATS を更新する。"""
+    global CATS, NEUTRAL_CATS, _CATS
+    _CATS = load_categories(CFG["categories"])
+    CATS = _CATS["all"]
+    NEUTRAL_CATS = _CATS["neutral"]
+    return _CATS
 
 CSS = """
 body{font-family:system-ui,"Hiragino Sans","Yu Gothic",sans-serif;margin:0;background:#f5f6f8;color:#222}
@@ -54,7 +63,7 @@ def page(title, body, msg="", err=False):
     m = f'<div class="msg{" err" if err else ""}">{h(msg)}</div>' if msg else ""
     return f"""<!doctype html><html lang="ja"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>{h(title)} - 家計簿</title><style>{CSS}</style>
-<header><b>家計簿</b><a href="/">ダッシュボード</a><a href="/transactions">明細</a><a href="/import">取り込み</a></header>
+<header><b>家計簿</b><a href="/">ダッシュボード</a><a href="/transactions">明細</a><a href="/categories">カテゴリ</a><a href="/import">取り込み</a></header>
 <main>{m}{body}</main><div id="pie-tooltip" class="pie-tooltip"></div>
 <script>
 const pieTooltip=document.getElementById("pie-tooltip");
@@ -336,32 +345,31 @@ def transactions(q, msg=""):
     if g("q"): sql += " AND description LIKE ?"; args.append(f"%{g('q')}%")
     rows = con.execute(sql + " ORDER BY date DESC, id DESC LIMIT 500", args).fetchall()
     accts = [r[0] for r in con.execute("SELECT DISTINCT account FROM transactions")]
-    catall = sorted(set(CATS) | {r[0] for r in con.execute("SELECT DISTINCT category FROM transactions") if r[0]})
+    # 定義済みカテゴリ + 明細にだけ残っている旧カテゴリ（選択可能に残す）
+    orphans = [r[0] for r in con.execute("SELECT DISTINCT category FROM transactions")
+               if r[0] and r[0] not in CATS]
+    catall = list(CATS) + sorted(orphans)
     sel = lambda cur, vals, name: f'<select name="{name}"><option value="">{name_jp[name]}: すべて</option>' + "".join(
         f'<option{" selected" if v == cur else ""}>{h(v)}</option>' for v in vals) + "</select>"
     name_jp = {"account": "口座", "category": "カテゴリ"}
     back = h(urlencode({k: v[0] for k, v in q.items()}))
-    datalist = '<datalist id="catlist">' + "".join(f'<option value="{h(c)}">' for c in catall) + "</datalist>"
     trs = ""
     for r in rows:
-        cur = h(r["category"] or "")
+        co = "".join(f'<option{" selected" if c == r["category"] else ""}>{h(c)}</option>' for c in catall)
         trs += (f'<tr><td>{r["date"]}</td><td>{h(r["account"])}</td><td>{h(r["description"])}</td>'
                 f'<td class="n {cls(r["amount"])}">{yen(r["amount"])}</td>'
                 f'<td><form class="inline" method="post" action="/category">'
                 f'<input type="hidden" name="id" value="{r["id"]}">'
                 f'<input type="hidden" name="back" value="{back}">'
-                f'<input name="category" list="catlist" value="{cur}" size="10" '
-                f'placeholder="自由入力可" title="候補から選ぶか、任意の名前を入力してEnter">'
-                f'<button type="submit">更新</button> '
+                f'<select name="category" onchange="this.form.submit()">{co}</select> '
                 f'<label title="同じ摘要の明細すべてに適用"><input type="checkbox" name="all" value="1">同摘要も</label>'
                 f'</form></td></tr>')
     total = sum(r["amount"] for r in rows)
     body = f"""<div class="card"><form class="filters" method="get">
 <input type="month" name="month" value="{h(g('month'))}">{sel(g('account'), accts, 'account')}{sel(g('category'), catall, 'category')}
 <input name="q" placeholder="摘要を検索" value="{h(g('q'))}"><button>絞り込み</button> <a href="/transactions">クリア</a></form>
-{datalist}
 <p>{len(rows)}件 / 合計 <b class="{cls(total)}">{yen(total)}</b> 円（最大500件表示）</p>
-<p style="font-size:13px;color:#666">カテゴリは候補から選ぶか、任意の名前を入力して「更新」できます。候補の追加・変更は <code>categories.toml</code> を編集してください。</p>
+<p style="font-size:13px;color:#666">カテゴリの追加・削除は <a href="/categories">カテゴリ</a> ページで行います。</p>
 <table><tr><th>日付</th><th>口座</th><th>摘要</th><th class="n">金額</th><th>カテゴリ</th></tr>{trs}</table></div>"""
     return page("明細", body, msg)
 
@@ -412,6 +420,91 @@ def do_import(fields, files):
     return import_form("\n".join(lines), any("失敗" in l for l in lines))
 
 
+
+def categories_page(msg="", err=False):
+    """カテゴリ編集画面（支出 / 収入 / 振替）。"""
+    c = reload_categories()
+    def section(title, kind, items, note=""):
+        rows = ""
+        for name in items:
+            rows += (
+                f'<tr><td>{h(name)}</td><td>'
+                f'<form class="inline" method="post" action="/categories" style="display:inline">'
+                f'<input type="hidden" name="action" value="delete">'
+                f'<input type="hidden" name="kind" value="{kind}">'
+                f'<input type="hidden" name="name" value="{h(name)}">'
+                f'<button type="submit" onclick="return confirm(\'削除しますか？\')">削除</button>'
+                f'</form></td></tr>'
+            )
+        return (
+            f'<div class="card"><h3>{h(title)}</h3>'
+            f'{f"<p style=\"font-size:13px;color:#666\">{h(note)}</p>" if note else ""}'
+            f'<table><tr><th>名前</th><th></th></tr>'
+            f'{rows or "<tr><td colspan=2>なし</td></tr>"}</table></div>'
+        )
+    neutral_list = sorted(c["neutral"])
+    add_form = """<div class="card"><h3>カテゴリを追加</h3>
+<form method="post" action="/categories" class="filters">
+<input type="hidden" name="action" value="add">
+<input name="name" placeholder="カテゴリ名" required maxlength="40">
+<select name="kind">
+<option value="expense">支出</option>
+<option value="income">収入</option>
+<option value="neutral">振替（収支に含めない）</option>
+</select>
+<button type="submit">追加</button>
+</form></div>"""
+    body = add_form
+    body += section("支出", "expense", c["expense"])
+    body += section("収入", "income", c["income"])
+    body += section("振替（収入・支出に含めない）", "neutral", neutral_list,
+                    "口座間の移動など。ダッシュボードの収入・支出・差引から除外されます。")
+    body += '<p style="font-size:13px;color:#666">変更は categories.toml に保存されます。</p>'
+    return page("カテゴリ", body, msg, err)
+
+
+def do_categories(fields):
+    """カテゴリの追加・削除。fields は parse_qs の結果。"""
+    def one(key):
+        v = fields.get(key, [""])
+        return (v[0] if isinstance(v, list) else v or "").strip()
+    action, kind, name = one("action"), one("kind"), one("name")
+
+    c = reload_categories()
+    expense, income = list(c["expense"]), list(c["income"])
+    neutral = list(c["neutral"])
+
+    if action == "add":
+        if not name:
+            return categories_page("名前を入力してください", True)
+        if kind not in ("expense", "income", "neutral"):
+            return categories_page("種別が不正です", True)
+        # 他グループにあれば移す
+        for lst in (expense, income, neutral):
+            if name in lst:
+                lst.remove(name)
+        if kind == "expense":
+            expense.append(name)
+        elif kind == "income":
+            income.append(name)
+        else:
+            neutral.append(name)
+        save_categories(CFG["categories"], expense, income, neutral)
+        reload_categories()
+        return categories_page(f"追加しました: {name}")
+    if action == "delete":
+        if not name:
+            return categories_page("削除対象がありません", True)
+        target = {"expense": expense, "income": income, "neutral": neutral}.get(kind)
+        if target is None or name not in target:
+            return categories_page("見つかりませんでした", True)
+        target.remove(name)
+        save_categories(CFG["categories"], expense, income, neutral)
+        reload_categories()
+        return categories_page(f"削除しました: {name}")
+    return categories_page("不明な操作です", True)
+
+
 def set_category(f):
     con = connect(CFG["db"])
     cat = f.get("category", "")
@@ -436,6 +529,7 @@ class H(BaseHTTPRequestHandler):
         try:
             if u.path == "/": self._send(dashboard(q))
             elif u.path == "/transactions": self._send(transactions(q))
+            elif u.path == "/categories": self._send(categories_page())
             elif u.path == "/import": self._send(import_form())
             else: self._send(page("404", "<p>ページがありません</p>"), 404)
         except Exception as e:
@@ -449,6 +543,9 @@ class H(BaseHTTPRequestHandler):
             elif self.path == "/category":
                 f = {k: v[0] for k, v in parse_qs(body.decode()).items()}
                 set_category(f); self._redirect("/transactions?" + f.get("back", ""))
+            elif self.path == "/categories":
+                f = parse_qs(body.decode())
+                self._send(do_categories(f))
             else: self._send(page("404", "<p>ページがありません</p>"), 404)
         except Exception as e:
             self._send(page("エラー", "", f"{type(e).__name__}: {e}", True), 500)

@@ -99,5 +99,34 @@ class DashboardTest(unittest.TestCase):
         self.assertEqual(c["neutral"], frozenset({"内部振替"}))
         self.assertEqual(c["all"], ["おやつ", "臨時収入", "内部振替"])
 
+
+    def test_categories_page_lists_defaults(self):
+        html = web.categories_page()
+        self.assertIn("カテゴリを追加", html)
+        self.assertIn("賞与", html)
+        self.assertIn("配当", html)
+        self.assertIn("振替", html)
+
+    def test_categories_add_and_delete(self):
+        path = Path(self.tmp.name) / "categories.toml"
+        web.CFG["categories"] = str(path)
+        # start from defaults written out
+        from kakeibo.categorize import save_categories, load_categories
+        c = load_categories()  # defaults
+        save_categories(path, c["expense"], c["income"], list(c["neutral"]))
+        web.reload_categories()
+        html = web.do_categories({"action": ["add"], "kind": ["expense"], "name": ["おやつ"]})
+        self.assertIn("追加しました: おやつ", html)
+        self.assertIn("おやつ", load_categories(path)["expense"])
+        html = web.do_categories({"action": ["delete"], "kind": ["expense"], "name": ["おやつ"]})
+        self.assertIn("削除しました: おやつ", html)
+        self.assertNotIn("おやつ", load_categories(path)["expense"])
+
+    def test_transactions_use_select_not_free_input(self):
+        html = web.transactions({})
+        self.assertIn("<select name=\"category\"", html)
+        self.assertNotIn("datalist", html)
+        self.assertNotIn("自由入力", html)
+
 if __name__ == "__main__":
     unittest.main()
