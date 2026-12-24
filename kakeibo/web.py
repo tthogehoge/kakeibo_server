@@ -9,7 +9,7 @@ from urllib.parse import urlparse, parse_qs, urlencode
 from .profile import load_profiles
 from .parse import parse_file
 from .db import connect, insert_many
-from .categorize import load_rules, make_categorizer, load_categories, save_categories, add_rule
+from .categorize import load_rules, make_categorizer, load_categories, save_categories, add_rule, save_rules, Rule
 
 CFG = {
     "db": os.environ.get("KAKEIBO_DB", "kakeibo.db"),
@@ -63,7 +63,7 @@ def page(title, body, msg="", err=False):
     m = f'<div class="msg{" err" if err else ""}">{h(msg)}</div>' if msg else ""
     return f"""<!doctype html><html lang="ja"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>{h(title)} - 家計簿</title><style>{CSS}</style>
-<header><b>家計簿</b><a href="/">ダッシュボード</a><a href="/transactions">明細</a><a href="/search">検索</a><a href="/categories">カテゴリ</a><a href="/import">取り込み</a></header>
+<header><b>家計簿</b><a href="/">ダッシュボード</a><a href="/transactions">明細</a><a href="/search">検索</a><a href="/categories">カテゴリ</a><a href="/rules">ルール</a><a href="/import">取り込み</a></header>
 <main>{m}{body}</main><div id="pie-tooltip" class="pie-tooltip"></div>
 <script>
 const pieTooltip=document.getElementById("pie-tooltip");
@@ -609,6 +609,20 @@ def search_page(q, msg="", err=False):
     kw_default = filt["q"]
     df_default = filt["day_from"]
     dt_default = filt["day_to"]
+    def _gq(k):
+        v = q.get(k, "")
+        if isinstance(v, list):
+            v = v[0] if v else ""
+        return (v or "").strip()
+    edit_index = _gq("edit")
+    edit_hidden = f'<input type="hidden" name="edit_index" value="{h(edit_index)}">' if edit_index else ""
+    rule_btn = "ルールを更新" if edit_index else "ルールとして登録"
+    rule_title = f"ルール編集（#{int(edit_index)+1}）" if edit_index.isdigit() else "ルールとして登録"
+    # 編集時はカテゴリ初期選択
+    edit_cat = _gq("category") if edit_index else ""
+    cat_opts_rule = "".join(
+        f'<option value="{h(c)}"{" selected" if c == edit_cat else ""}>{h(c)}</option>' for c in catall
+    )
 
     actions = f"""<div class="card"><h3>検索結果への操作</h3>
 <p style="font-size:13px;color:#666">表示中 {len(rows)} 件（最大500件）。</p>
@@ -618,7 +632,7 @@ def search_page(q, msg="", err=False):
 <button type="submit">全部にカテゴリを適用</button>
 </form>
 <form method="post" action="/search/rule" class="filters">
-{hidden}
+{hidden}{edit_hidden}
 <input name="keyword" placeholder="キーワード（摘要に含まれる文字）" value="{h(kw_default)}" required size="20">
 <select name="rule_account">{rule_acct_opts}</select>
 <label>毎月の日
@@ -626,13 +640,13 @@ def search_page(q, msg="", err=False):
 〜
 <input type="number" name="rule_day_to" min="1" max="31" value="{h(dt_default)}" style="width:3.5em" title="空=開始と同じ">
 </label>
-<select name="category" required><option value="">カテゴリを選択</option>{cat_opts}</select>
+<select name="category" required><option value="">カテゴリを選択</option>{cat_opts_rule}</select>
 <label><input type="checkbox" name="also_apply" value="1" checked> 今の検索結果にも適用</label>
-<button type="submit">ルールとして登録</button>
+<button type="submit">{rule_btn}</button>
 </form>
+<p style="font-size:13px;color:#666">{rule_title} — 照合は<strong>先勝ち</strong>（上のルール優先）。管理は <a href="/rules">ルール</a> ページ。</p>
 <p style="font-size:13px;color:#666">
-例: キーワード「給与」・口座「A銀行」・毎月の日 23〜27・カテゴリ「給与」<br>
-→ 取り込み時、毎月23〜27日かつその口座で摘要に「給与」が含まれる明細に自動適用（rules.toml）。日は空のままでも登録できます。
+例: キーワード「給与」・口座「A銀行」・毎月の日 23〜27・カテゴリ「給与」 → 取り込み時に自動適用。
 </p>
 </div>"""
 
@@ -671,6 +685,7 @@ def do_search_rule(fields):
     keyword, cat = one("keyword"), one("category")
     rule_account = one("rule_account")
     rdf, rdt = one("rule_day_from"), one("rule_day_to")
+    edit_index = one("edit_index")
     also = one("also_apply") == "1"
     if not keyword or not cat:
         return search_page(fields, "キーワードとカテゴリを指定してください", True)
@@ -682,11 +697,37 @@ def do_search_rule(fields):
             day_to = int(rdt)
     except ValueError:
         return search_page(fields, "毎月の日が不正です", True)
+    if day_from is not None and day_to is None:
+        day_to = day_from
+    if day_to is not None and day_from is None:
+        day_from = day_to
+    if day_from is not None and day_to is not None and day_from > day_to:
+        day_from, day_to = day_to, day_from
+    from kakeibo.categorize import _norm
+    new_rule = Rule(
+        keyword=_norm(keyword),
+        category=cat,
+        account=_norm(rule_account) if rule_account else "",
+        day_from=day_from,
+        day_to=day_to,
+        keyword_raw=keyword,
+        account_raw=rule_account,
+    )
     try:
-        add_rule(CFG["rules"], keyword, cat, account=rule_account,
-                 day_from=day_from, day_to=day_to)
+        if edit_index != "":
+            idx = int(edit_index)
+            rules = load_rules(CFG["rules"])
+            if idx < 0 or idx >= len(rules):
+                return search_page(fields, "更新対象のルールが見つかりません", True)
+            rules[idx] = new_rule
+            save_rules(CFG["rules"], rules)
+            verb = "更新"
+        else:
+            add_rule(CFG["rules"], keyword, cat, account=rule_account,
+                     day_from=day_from, day_to=day_to)
+            verb = "登録"
     except Exception as e:
-        return search_page(fields, f"ルール登録に失敗: {e}", True)
+        return search_page(fields, f"ルール保存に失敗: {e}", True)
     parts = [f"「{keyword}」→「{cat}」"]
     if rule_account:
         parts.append(f"口座={rule_account}")
@@ -697,7 +738,7 @@ def do_search_rule(fields):
             parts.append(f"毎月{a}日")
         else:
             parts.append(f"毎月{a}〜{b}日")
-    msg = "ルールを登録しました: " + " / ".join(parts)
+    msg = f"ルールを{verb}しました: " + " / ".join(parts)
     filt = {
         "date_from": one("date_from"), "date_to": one("date_to"),
         "account": one("account"), "q": one("q"),
@@ -724,6 +765,85 @@ def set_category(f):
     con.close()
 
 
+def rules_page(msg="", err=False):
+    """ルール一覧・削除・並び替え。編集は検索ページへ。照合は先勝ち。"""
+    rules = load_rules(CFG["rules"])
+    rows = ""
+    for i, r in enumerate(rules):
+        day = ""
+        if r.day_from is not None and r.day_to is not None:
+            day = f"{r.day_from}" if r.day_from == r.day_to else f"{r.day_from}〜{r.day_to}"
+        acc = r.account_raw or "（指定なし）"
+        # 編集 → 検索ページに条件を載せる
+        params = {"q": r.keyword_raw, "edit": str(i), "category": r.category}
+        if r.account_raw:
+            params["account"] = r.account_raw
+        if r.day_from is not None:
+            params["day_from"] = str(r.day_from)
+        if r.day_to is not None:
+            params["day_to"] = str(r.day_to)
+        edit_url = "/search?" + urlencode(params)
+        rows += (
+            f"<tr><td class=\"n\">{i+1}</td>"
+            f"<td>{h(r.keyword_raw)}</td>"
+            f"<td>{h(acc)}</td>"
+            f"<td class=\"n\">{h(day) or '—'}</td>"
+            f"<td>{h(r.category)}</td>"
+            f"<td>"
+            f'<a href="{edit_url}">編集</a> '
+            f'<form class="inline" method="post" action="/rules" style="display:inline">'
+            f'<input type="hidden" name="index" value="{i}">'
+            f'<button type="submit" name="action" value="up" title="上へ">↑</button>'
+            f'<button type="submit" name="action" value="down" title="下へ">↓</button>'
+            f'<button type="submit" name="action" value="delete" onclick="return confirm(\'削除しますか？\')">削除</button>'
+            f"</form></td></tr>"
+        )
+    body = f"""<div class="card">
+<h3>分類ルール</h3>
+<p style="font-size:13px;color:#666">
+<strong>先勝ち</strong>です。上から順に見て、<em>最初に一致したルール</em>が適用されます（あと勝ちではありません）。
+並び替えで優先度を変えられます。新規追加は検索ページから。
+</p>
+<table>
+<tr><th>#</th><th>キーワード</th><th>口座</th><th>毎月の日</th><th>カテゴリ</th><th>操作</th></tr>
+{rows or "<tr><td colspan=6>ルールがありません</td></tr>"}
+</table>
+<p style="font-size:13px;color:#666">保存先: <code>{h(CFG["rules"])}</code> ／ <a href="/search">検索でルール追加</a></p>
+</div>"""
+    return page("ルール", body, msg, err)
+
+
+def do_rules(fields):
+    def one(k):
+        v = fields.get(k, [""])
+        return (v[0] if isinstance(v, list) else v or "").strip()
+    action, index_s = one("action"), one("index")
+    try:
+        i = int(index_s)
+    except ValueError:
+        return rules_page("対象が不正です", True)
+    rules = load_rules(CFG["rules"])
+    if i < 0 or i >= len(rules):
+        return rules_page("ルールが見つかりません", True)
+    if action == "delete":
+        name = rules[i].keyword_raw
+        del rules[i]
+        save_rules(CFG["rules"], rules)
+        return rules_page(f"削除しました: {name}")
+    if action == "up" and i > 0:
+        rules[i - 1], rules[i] = rules[i], rules[i - 1]
+        save_rules(CFG["rules"], rules)
+        return rules_page("上に移動しました")
+    if action == "down" and i < len(rules) - 1:
+        rules[i + 1], rules[i] = rules[i], rules[i + 1]
+        save_rules(CFG["rules"], rules)
+        return rules_page("下に移動しました")
+    if action in ("up", "down"):
+        return rules_page("端のため移動できません")
+    return rules_page("不明な操作です", True)
+
+
+
 class H(BaseHTTPRequestHandler):
     def _send(self, html, code=200):
         b = html.encode(); self.send_response(code)
@@ -740,6 +860,7 @@ class H(BaseHTTPRequestHandler):
             elif u.path == "/transactions": self._send(transactions(q))
             elif u.path == "/search": self._send(search_page(q))
             elif u.path == "/categories": self._send(categories_page())
+            elif u.path == "/rules": self._send(rules_page())
             elif u.path == "/import": self._send(import_form())
             else: self._send(page("404", "<p>ページがありません</p>"), 404)
         except Exception as e:
@@ -756,6 +877,9 @@ class H(BaseHTTPRequestHandler):
             elif self.path == "/categories":
                 f = parse_qs(body.decode())
                 self._send(do_categories(f))
+            elif self.path == "/rules":
+                f = parse_qs(body.decode())
+                self._send(do_rules(f))
             elif self.path == "/search/apply":
                 f = parse_qs(body.decode())
                 self._send(do_search_apply(f))

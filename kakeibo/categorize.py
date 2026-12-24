@@ -144,6 +144,33 @@ def add_rule(
     path.write_text(existing + "\n".join(lines), encoding="utf-8")
 
 
+def save_rules(path: str | Path, rules: list[Rule]) -> None:
+    """rules.toml をルール一覧で上書きする（並び順＝先勝ちの優先順）。"""
+    def esc(s: str) -> str:
+        return s.replace("\\", "\\\\").replace('"', '\\"')
+
+    lines = [
+        "# 分類ルール（上から順に最初に一致したものを採用＝先勝ち）",
+        "# keyword 必須。任意: account / day_from / day_to",
+        "",
+    ]
+    for r in rules:
+        kw = r.keyword_raw or r.keyword
+        cat = r.category
+        acc = r.account_raw or ""
+        lines.append("[[rule]]")
+        lines.append(f'keyword = "{esc(kw)}"')
+        lines.append(f'category = "{esc(cat)}"')
+        if acc:
+            lines.append(f'account = "{esc(acc)}"')
+        if r.day_from is not None and r.day_to is not None:
+            lines.append(f"day_from = {r.day_from}")
+            lines.append(f"day_to = {r.day_to}")
+        lines.append("")
+    Path(path).write_text("\n".join(lines), encoding="utf-8")
+
+
+
 DEFAULT_EXPENSE = ["食費", "住居", "光熱費", "通信費", "交通費", "日用品", "通販", "医療", "娯楽", "未分類"]
 DEFAULT_INCOME = ["給与", "賞与", "配当", "利息", "その他収入", "収入(未分類)"]
 DEFAULT_NEUTRAL = ["振替", "移動", "除外"]

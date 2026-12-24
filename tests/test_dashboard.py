@@ -191,5 +191,50 @@ class DashboardTest(unittest.TestCase):
         self.assertEqual(cat(Tx(date(2024, 3, 25), "給与振込", 1, None, ""), "B銀行"), "収入(未分類)")
 
 
+    def test_rules_page_lists_and_reorder(self):
+        rules_path = Path(self.tmp.name) / "rules.toml"
+        rules_path.write_text(
+            '[[rule]]\nkeyword = "AAA"\ncategory = "食費"\n\n'
+            '[[rule]]\nkeyword = "BBB"\ncategory = "娯楽"\n',
+            encoding="utf-8",
+        )
+        web.CFG["rules"] = str(rules_path)
+        html = web.rules_page()
+        self.assertIn("先勝ち", html)
+        self.assertIn("AAA", html)
+        self.assertIn("BBB", html)
+        self.assertIn("編集", html)
+        web.do_rules({"action": ["down"], "index": ["0"]})
+        from kakeibo.categorize import load_rules
+        rules = load_rules(rules_path)
+        self.assertEqual(rules[0].keyword_raw, "BBB")
+        self.assertEqual(rules[1].keyword_raw, "AAA")
+        web.do_rules({"action": ["delete"], "index": ["0"]})
+        rules = load_rules(rules_path)
+        self.assertEqual(len(rules), 1)
+        self.assertEqual(rules[0].keyword_raw, "AAA")
+
+    def test_search_rule_edit_updates_existing(self):
+        from kakeibo.categorize import load_rules
+        rules_path = Path(self.tmp.name) / "rules.toml"
+        rules_path.write_text(
+            '[[rule]]\nkeyword = "旧KW"\ncategory = "食費"\n',
+            encoding="utf-8",
+        )
+        web.CFG["rules"] = str(rules_path)
+        html = web.do_search_rule({
+            "keyword": ["新KW"], "category": ["給与"],
+            "rule_account": [""], "rule_day_from": [""], "rule_day_to": [""],
+            "edit_index": ["0"], "also_apply": [""],
+            "q": ["新KW"], "account": [""], "day_from": [""], "day_to": [""],
+            "date_from": [""], "date_to": [""],
+        })
+        self.assertIn("更新しました", html)
+        rules = load_rules(rules_path)
+        self.assertEqual(len(rules), 1)
+        self.assertEqual(rules[0].keyword_raw, "新KW")
+        self.assertEqual(rules[0].category, "給与")
+
+
 if __name__ == "__main__":
     unittest.main()
