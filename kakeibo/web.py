@@ -435,5 +435,7 @@ def serve(host="127.0.0.1", port=8000):
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--db", default=CFG["db"]); ap.add_argument("--profiles", default="profiles")
-    ap.add_argument("--rules", default="rules.toml"); ap.add_argument("--port", type=int, default=8000)
-    a = ap.parse_args(); CFG.update(db=a.db, profiles=a.profiles, rules=a.rules); serve(port=a.port)
+    ap.add_argument("--rules", default="rules.toml")
+    ap.add_argument("--host", default="127.0.0.1", help="bind address (default: 127.0.0.1, use 0.0.0.0 for LAN)")
+    ap.add_argument("--port", type=int, default=8000)
+    a = ap.parse_args(); CFG.update(db=a.db, profiles=a.profiles, rules=a.rules); serve(host=a.host, port=a.port)
