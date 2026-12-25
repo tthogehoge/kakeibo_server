@@ -63,9 +63,14 @@ def _col(row: list[str], header: list[str] | None, key):
 def rows_to_txs(rows: list[list[str]], p: Profile, has_header: bool = True) -> list[Tx]:
     header = rows[0] if has_header else None
     body = rows[1:] if has_header else rows
+    if (p.filter_column is None) != (p.filter_value is None):
+        raise ValueError("filter_column と filter_value は両方指定してください")
     out: list[Tx] = []
     for row in body:
         if not any(_clean(c) for c in row): continue
+        if p.filter_column is not None:
+            if _clean(_col(row, header, p.filter_column)) != _clean(p.filter_value):
+                continue
         ds = _col(row, header, p.date)
         try:
             d = parse_date(ds, p.date_format, p.era)

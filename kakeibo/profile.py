@@ -24,6 +24,8 @@ class Profile:
     balance: str | int | None = None
     amount_sign: int = 1              # amount列で「出金が正」なら -1 (カード明細など)
     era: bool = False                 # 和暦(R6.1.5 など)を使う場合
+    filter_column: str | int | None = None
+    filter_value: str | None = None
     pdf_table_settings: dict = field(default_factory=dict)
 
 
