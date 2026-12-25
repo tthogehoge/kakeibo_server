@@ -61,6 +61,20 @@ class DashboardTest(unittest.TestCase):
         self.assertIn("前期間比", html)
         self.assertIn("aria-label=\"資産推移\"", html)
 
+    def test_dashboard_renders_year_with_only_neutral_transactions(self):
+        con = connect(self.db_path)
+        con.execute(
+            "INSERT INTO transactions(uid,account,date,description,amount,category) "
+            "VALUES(?,?,?,?,?,?)",
+            ("neutral-only-year", "bank", "2018-01-01", "振替", -500, "振替"),
+        )
+        con.commit()
+        con.close()
+
+        html = web.dashboard({"period": ["year"], "year": ["2018"]})
+        self.assertIn("2018", html)
+        self.assertIn("年別収支", html)
+
 
     def test_neutral_category_excluded_from_income_expense(self):
         con = connect(self.db_path)
@@ -174,6 +188,26 @@ class DashboardTest(unittest.TestCase):
         # 明細にカテゴリがあれば検索リンクにも載せる
         self.assertIn("category=", html)
         self.assertIn("%E7%B5%A6%E4%B8%8E", html)  # 給与 URL-encoded
+
+    def test_unclassified_transaction_search_uses_last_category(self):
+        con = connect(self.db_path)
+        con.execute(
+            "INSERT INTO transactions(uid,account,date,description,amount,category) "
+            "VALUES(?,?,?,?,?,?)",
+            ("unclassified-search", "A銀行", "2024-01-10", "コンビニ", -500, "未分類"),
+        )
+        con.commit()
+        con.close()
+        web.remember_category("食費")
+        html = web.transactions({})
+        self.assertIn("category=%E9%A3%9F%E8%B2%BB", html)
+        self.assertNotIn("category=%E6%9C%AA%E5%88%86%E9%A1%9E", html)
+
+    def test_search_page_has_no_category_filter_field(self):
+        html = web.search_page({"account": ["A銀行"], "q": ["コンビニ"]})
+        self.assertNotIn('title="検索結果の絞り込みには使いません', html)
+        self.assertNotIn('name="category" title=', html)
+        self.assertIn('name="category"', html)  # 適用・ルール用カテゴリは残す
 
     def test_search_page_and_rule_with_day_account(self):
         from datetime import date
@@ -320,6 +354,32 @@ class DashboardTest(unittest.TestCase):
         self.assertEqual(len(rules), 1)
         self.assertEqual(rules[0].keyword_raw, "新KW")
         self.assertEqual(rules[0].category, "給与")
+
+    def test_search_category_change_from_bonus_to_dividend(self):
+        con = connect(self.db_path)
+        con.execute(
+            "INSERT INTO transactions(uid,account,date,description,amount,category) "
+            "VALUES(?,?,?,?,?,?)",
+            ("bonus-dividend", "A銀行", "2024-01-10", "配当金", 1000, "賞与"),
+        )
+        con.commit()
+        con.close()
+
+        web.remember_category("賞与")
+        html = web.do_search_apply({
+            "category": ["配当"],
+            "account": ["A銀行"], "q": ["配当金"],
+            "date_from": [""], "date_to": [""],
+            "day_from": [""], "day_to": [""],
+        })
+        self.assertIn("配当", html)
+        self.assertRegex(html, r'<option value="配当"[^>]*selected')
+        con = connect(self.db_path)
+        row = con.execute(
+            "SELECT category FROM transactions WHERE uid=?", ("bonus-dividend",)
+        ).fetchone()
+        con.close()
+        self.assertEqual(row[0], "配当")
 
 
 if __name__ == "__main__":

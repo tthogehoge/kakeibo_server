@@ -38,7 +38,7 @@ LAST_CATEGORY = ""
 def remember_category(cat: str) -> None:
     global LAST_CATEGORY
     cat = (cat or "").strip()
-    if cat:
+    if cat and cat not in ("未分類", "収入(未分類)"):
         LAST_CATEGORY = cat
 
 CSS = """
@@ -67,7 +67,7 @@ form.inline{display:inline}.filters{display:flex;gap:8px;flex-wrap:wrap;margin-b
 
 
 def yen(n): return f"{n:,}"
-def cls(n): return "pos" if n > 0 else "neg" if n < 0 else ""
+def cls(n): return "pos" if n is not None and n > 0 else "neg" if n is not None and n < 0 else ""
 
 
 def page(title, body, msg="", err=False):
@@ -233,9 +233,9 @@ def dashboard(q):
     not_neutral = (" AND (category IS NULL OR category NOT IN (%s))" % ",".join("?" * len(neutral))) if neutral else ""
     months = con.execute(
         "SELECT substr(date,1,7) m,"
-        " SUM(CASE WHEN amount>0" + not_neutral + " THEN amount END) inc,"
-        " SUM(CASE WHEN amount<0" + not_neutral + " THEN amount END) exp,"
-        " SUM(CASE WHEN 1=1" + not_neutral + " THEN amount END) net"
+        " COALESCE(SUM(CASE WHEN amount>0" + not_neutral + " THEN amount END),0) inc,"
+        " COALESCE(SUM(CASE WHEN amount<0" + not_neutral + " THEN amount END),0) exp,"
+        " COALESCE(SUM(CASE WHEN 1=1" + not_neutral + " THEN amount END),0) net"
         " FROM transactions GROUP BY m ORDER BY m",
         (neutral * 3) if neutral else (),
     ).fetchall()
@@ -251,9 +251,9 @@ def dashboard(q):
     if period == "year":
         rows = con.execute(
             "SELECT substr(date,1,4) m,"
-            " SUM(CASE WHEN amount>0" + not_neutral + " THEN amount END) inc,"
-            " SUM(CASE WHEN amount<0" + not_neutral + " THEN amount END) exp,"
-            " SUM(CASE WHEN 1=1" + not_neutral + " THEN amount END) net"
+            " COALESCE(SUM(CASE WHEN amount>0" + not_neutral + " THEN amount END),0) inc,"
+            " COALESCE(SUM(CASE WHEN amount<0" + not_neutral + " THEN amount END),0) exp,"
+            " COALESCE(SUM(CASE WHEN 1=1" + not_neutral + " THEN amount END),0) net"
             " FROM transactions GROUP BY m ORDER BY m",
             (neutral * 3) if neutral else (),
         ).fetchall()
@@ -371,8 +371,11 @@ def transactions(q, msg=""):
             "account": r["account"] or "",
             "q": r["description"] or "",
         }
-        if r["category"]:
-            sq_params["category"] = r["category"]
+        category = (r["category"] or "").strip()
+        if category not in ("", "未分類", "収入(未分類)"):
+            sq_params["category"] = category
+        elif LAST_CATEGORY:
+            sq_params["category"] = LAST_CATEGORY
         sq = urlencode(sq_params)
         trs += (f'<tr><td>{r["date"]}</td><td>{h(r["account"])}</td><td>{h(r["description"])}</td>'
                 f'<td class="n {cls(r["amount"])}">{yen(r["amount"])}</td>'
@@ -595,15 +598,6 @@ def search_page(q, msg="", err=False):
     )
     # 検索条件の hidden（カテゴリは検索条件ではないので入れない＝select と二重送信を防ぐ）
     hidden = "".join(f'<input type="hidden" name="{k}" value="{h(v)}">' for k, v in filt.items() if v)
-    # 再検索してもカテゴリ選択が残るよう GET フォームにも載せる（結果の絞り込みには使わない）
-    cat_opts_get = (
-        '<option value="">カテゴリ（適用用）</option>'
-        + "".join(
-            f'<option value="{h(c)}"{" selected" if c == selected_cat else ""}>{h(c)}</option>'
-            for c in catall
-        )
-    )
-
     form = f"""<div class="card"><h3>検索</h3>
 <form class="filters" method="get" action="/search">
 <label>開始日 <input type="date" name="date_from" value="{h(filt["date_from"])}"></label>
@@ -615,11 +609,10 @@ def search_page(q, msg="", err=False):
 〜
 <input type="number" name="day_to" min="1" max="31" value="{h(filt["day_to"])}" style="width:3.5em" title="終了（空=開始と同じ）">
 </label>
-<select name="category" title="検索結果の絞り込みには使いません。適用・ルール用の初期値です">{cat_opts_get}</select>
 <button type="submit">検索</button>
 <a href="/search">クリア</a>
 </form>
-<p style="font-size:13px;color:#666">明細の「検索」からは口座・摘要のみ入ります（毎月の日は空）。カテゴリ欄は結果の絞り込みには使わず、下の適用・ルールの初期値になります。</p>
+<p style="font-size:13px;color:#666">明細の「検索」からは口座・摘要のみ入ります（毎月の日は空）。カテゴリは検索条件には使用せず、下の適用・ルールで選択します。</p>
 </div>"""
 
     if not has_filter:
