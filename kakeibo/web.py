@@ -1,7 +1,7 @@
 """標準ライブラリのみのWeb UI。  python -m kakeibo.web  → http://127.0.0.1:8000"""
 from __future__ import annotations
 import argparse, tempfile, os, math, json, calendar
-from datetime import date
+from datetime import date, timedelta
 from dataclasses import replace
 import unicodedata
 from email import message_from_bytes
@@ -439,13 +439,80 @@ def dashboard(q):
     return page("ダッシュボード", body)
 
 
+def _period(q):
+    """明細の期間指定を (年, 月, 日) に揃える。不正な値や親と矛盾する値は無視する。"""
+    def valid(value, suffix):
+        try:
+            return value if date.fromisoformat(value + suffix).isoformat() == value + suffix else ""
+        except ValueError:
+            return ""
+
+    g = lambda k: q.get(k, [""])[0]
+    day = valid(g("day"), "")
+    month = valid(g("month"), "-01") or day[:7]
+    year = valid(g("year"), "-01-01") or month[:4]
+    if not month.startswith(year):
+        month = ""
+    if not month or not day.startswith(month):
+        day = ""
+    return year, month, day
+
+
+def _adjacent_period(year, month, day, step):
+    """表示中と同じ単位で、前（step=-1）または次（step=1）の期間を返す。"""
+    try:
+        if day:
+            d = (date.fromisoformat(day) + timedelta(days=step)).isoformat()
+            return {"month": d[:7], "day": d}
+        if month:
+            y, m = divmod(int(month[:4]) * 12 + int(month[5:]) - 1 + step, 12)
+            return {"month": date(y, m + 1, 1).isoformat()[:7]}
+        return {"year": date(int(year) + step, 1, 1).isoformat()[:4]}
+    except (ValueError, OverflowError):
+        return None
+
+
+def _period_controls(con, q, year, month, day):
+    years = {r[0] for r in con.execute("SELECT DISTINCT substr(date,1,4) FROM transactions")}
+    if year:
+        years.add(year)
+
+    def select(label, name, current, all_label, options, clear=""):
+        opts = "".join(
+            f'<option value="{h(value)}"{" selected" if value == current else ""}>{h(text)}</option>'
+            for value, text in [("", all_label)] + options
+        )
+        return (f'<label>{label} <select name="{name}" onchange="{clear}this.form.submit()">'
+                f'{opts}</select></label>')
+
+    parts = [select("年", "year", year, "全期間", [(y, f"{y}年") for y in sorted(years, reverse=True)],
+                    "if(this.form.month)this.form.month.value='';if(this.form.day)this.form.day.value='';")]
+    if year:
+        parts.append(select("月", "month", month, "すべて",
+                            [(f"{year}-{m:02d}", f"{m}月") for m in range(1, 13)],
+                            "if(this.form.day)this.form.day.value='';"))
+    if month:
+        last = calendar.monthrange(int(year), int(month[5:]))[1]
+        parts.append(select("日", "day", day, "すべて",
+                            [(f"{month}-{d:02d}", f"{d}日") for d in range(1, last + 1)]))
+    if year:
+        others = {k: v[0] for k, v in q.items() if k in ("account", "category", "q")}
+        unit = "日" if day else "月" if month else "年"
+        for step, text in ((-1, f"← 前の{unit}"), (1, f"次の{unit} →")):
+            target = _adjacent_period(year, month, day, step)
+            if target:
+                parts.append(f'<a href="/transactions?{h(urlencode({**others, **target}))}">{text}</a>')
+    return "".join(parts)
+
+
 def transactions(q, msg=""):
     con = connect(CFG["db"])
     g = lambda k: q.get(k, [""])[0]
-    sql, args = "SELECT * FROM transactions WHERE 1=1", []
-    for k, col in (("month", "substr(date,1,7)"), ("year", "substr(date,1,4)"),
-                   ("day", "substr(date,1,10)"), ("account", "account")):
-        if g(k): sql += f" AND {col}=?"; args.append(g(k))
+    sql, args = "FROM transactions WHERE 1=1", []
+    year, month, day = _period(q)
+    for value, col in ((year, "substr(date,1,4)"), (month, "substr(date,1,7)"),
+                       (day, "substr(date,1,10)"), (g("account"), "account")):
+        if value: sql += f" AND {col}=?"; args.append(value)
     if g("q"): sql += " AND description LIKE ?"; args.append(f"%{g('q')}%")
     if g("category"):
         children = _CATS["subcategories"].get(_CATS["kind_of"].get(g("category"), ""), {})
@@ -456,7 +523,8 @@ def transactions(q, msg=""):
             args.extend(values)
         else:
             sql += " AND category=?"; args.append(g("category"))
-    rows = con.execute(sql + " ORDER BY date DESC, id DESC LIMIT 500", args).fetchall()
+    count, total = con.execute("SELECT COUNT(*), COALESCE(SUM(amount),0) " + sql, args).fetchone()
+    rows = con.execute("SELECT * " + sql + " ORDER BY date DESC, id DESC LIMIT 500", args).fetchall()
     accts = [r[0] for r in con.execute("SELECT DISTINCT account FROM transactions")]
     orphans = [r[0] for r in con.execute("SELECT DISTINCT category FROM transactions")
                if r[0] and r[0] not in CATS]
@@ -507,11 +575,10 @@ def transactions(q, msg=""):
                 f'<input type="hidden" name="back" value="{back}">'
                 f'<button type="submit">削除</button></form> '
                 f'<a href="/search?{sq}">検索</a></td></tr>')
-    total = sum(r["amount"] for r in rows)
     body = f"""<div class="card"><form class="filters" method="get">
-<input type="month" name="month" value="{h(g('month'))}">{sel(g('account'), accts, 'account')}{sel(g('category'), catall, 'category')}
+{_period_controls(con, q, year, month, day)}{sel(g('account'), accts, 'account')}{sel(g('category'), catall, 'category')}
 <input name="q" placeholder="摘要を検索" value="{h(g('q'))}"><button>絞り込み</button> <a href="/transactions">クリア</a></form>
-<p>{len(rows)}件 / 合計 <b class="{cls(total)}">{yen(total)}</b> 円（最大500件表示）</p>
+<p>{count}件 / 合計 <b class="{cls(total)}">{yen(total)}</b> 円（一覧の表示は最大500件）</p>
 <p style="font-size:13px;color:#666">「検索」で同口座・同摘要の明細を全期間から開き、金額に応じて収支区分も選択します。給与・賞与などは検索画面で「毎月の日」に幅を付けてルール登録できます。</p>
 <table><tr><th>日付</th><th>口座</th><th>摘要</th><th class="n">金額</th><th>カテゴリ</th></tr>{trs}</table></div>
 <script>
