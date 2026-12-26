@@ -96,7 +96,7 @@ def page(title, body, msg="", err=False):
     m = f'<div class="msg{" err" if err else ""}">{h(msg)}</div>' if msg else ""
     return f"""<!doctype html><html lang="ja"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>{h(title)} - 家計簿</title><style>{CSS}</style>
-<header><b>家計簿</b><a href="/">ダッシュボード</a><a href="/transactions">明細</a><a href="/duplicates">重複候補</a><a href="/search">検索</a><a href="/categories">カテゴリ</a><a href="/rules">ルール</a><a href="/import">取り込み</a></header>
+<header><b>家計簿</b><a href="/">ダッシュボード</a><a href="/transactions">明細</a><a href="/accounts">口座</a><a href="/duplicates">重複候補</a><a href="/search">検索</a><a href="/categories">カテゴリ</a><a href="/rules">ルール</a><a href="/import">取り込み</a></header>
 <main>{m}{body}</main><div id="pie-tooltip" class="pie-tooltip"></div>
 <script>
 const pieTooltip=document.getElementById("pie-tooltip");
@@ -179,6 +179,14 @@ def pie_chart(items, month, year=""):
             f'{"".join(legend)}</table>')
 
 
+def account_balance(rows):
+    """日付順の明細から (残高, 残高を記録した明細) を返す。残高記録がなければ取引累計と None。"""
+    for row in reversed(rows):
+        if row["balance"] is not None:
+            return row["balance"], row
+    return sum(r["amount"] for r in rows), None
+
+
 def asset_trend(con, view, selected_year, selected_month=""):
     """口座残高を優先し、残高未登録の口座は取引累計で資産推移を計算する。"""
     txs = con.execute(
@@ -210,11 +218,7 @@ def asset_trend(con, view, selected_year, selected_month=""):
         asset = 0
         for account in accounts:
             account_rows = [r for r in txs if r["account"] == account and r["date"] <= end]
-            balance_rows = [r for r in account_rows if r["balance"] is not None]
-            if balance_rows:
-                asset += balance_rows[-1]["balance"]
-            else:
-                asset += sum(r["amount"] for r in account_rows)
+            asset += account_balance(account_rows)[0]
         trend.append({"label": label, "value": asset})
     return trend
 
@@ -437,6 +441,35 @@ def dashboard(q):
 <table>{crow or "<tr><td>データなし</td></tr>"}</table></div>"""
     con.close()
     return page("ダッシュボード", body)
+
+
+def accounts_page():
+    con = connect(CFG["db"])
+    txs = con.execute(
+        "SELECT account,date,amount,balance FROM transactions ORDER BY date,id"
+    ).fetchall()
+    con.close()
+    by_account = {}
+    for tx in txs:
+        by_account.setdefault(tx["account"], []).append(tx)
+
+    total = 0
+    trs = ""
+    for account, rows in sorted(by_account.items()):
+        balance, recorded = account_balance(rows)
+        total += balance
+        source = f'{recorded["date"]} の残高' if recorded else "取引の累計"
+        url = "/transactions?" + urlencode({"account": account})
+        trs += (f'<tr><td><a href="{h(url)}">{h(account)}</a></td>'
+                f'<td class="n {cls(balance)}">{yen(balance)}</td><td>{h(source)}</td>'
+                f'<td class="n">{len(rows)}</td><td>{h(rows[0]["date"])}</td>'
+                f'<td>{h(rows[-1]["date"])}</td></tr>')
+    if not trs:
+        return page("口座", '<div class="card"><h3>口座一覧</h3><p>データがありません。</p></div>')
+    body = f"""<div class="card"><h3>口座一覧</h3>
+<p>{len(by_account)}口座 / 残高合計 <b class="{cls(total)}">{yen(total)}</b> 円</p>
+<div style="overflow-x:auto"><table><tr><th>口座</th><th class="n">残高</th><th>残高の根拠</th><th class="n">件数</th><th>最初の明細</th><th>最後の明細</th></tr>{trs}</table></div></div>"""
+    return page("口座", body)
 
 
 def _period(q):
@@ -1906,6 +1939,7 @@ class H(BaseHTTPRequestHandler):
         try:
             if u.path == "/": self._send(dashboard(q))
             elif u.path == "/transactions": self._send(transactions(q))
+            elif u.path == "/accounts": self._send(accounts_page())
             elif u.path == "/duplicates": self._send(duplicates_page())
             elif u.path == "/transaction/edit":
                 self._send(transaction_edit_page(q.get("id", [""])[0]))
