@@ -11,7 +11,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs, urlencode
 from .profile import load_profiles
 from .parse import Tx, parse_file
-from .db import connect, insert_many
+from .db import connect, insert_many, rename_account
 from .categorize import (
     Rule, add_rule, load_categories, load_rules, make_categorizer, matching_rule,
     save_categories, save_rules,
@@ -443,10 +443,13 @@ def dashboard(q):
     return page("ダッシュボード", body)
 
 
-def accounts_page():
+def accounts_page(msg="", err=False):
     con = connect(CFG["db"])
     txs = con.execute(
         "SELECT account,date,amount,balance FROM transactions ORDER BY date,id"
+    ).fetchall()
+    aliases = con.execute(
+        "SELECT old_name,new_name FROM account_aliases ORDER BY old_name"
     ).fetchall()
     con.close()
     by_account = {}
@@ -463,13 +466,75 @@ def accounts_page():
         trs += (f'<tr><td><a href="{h(url)}">{h(account)}</a></td>'
                 f'<td class="n {cls(balance)}">{yen(balance)}</td><td>{h(source)}</td>'
                 f'<td class="n">{len(rows)}</td><td>{h(rows[0]["date"])}</td>'
-                f'<td>{h(rows[-1]["date"])}</td></tr>')
+                f'<td>{h(rows[-1]["date"])}</td>'
+                f'<td><form class="inline" method="post" action="/accounts/rename" onsubmit="return confirmMerge(this)">'
+                f'<input type="hidden" name="old" value="{h(account)}">'
+                f'<input name="new" value="{h(account)}" list="account-names" required> '
+                f'<button>変更</button></form></td></tr>')
     if not trs:
-        return page("口座", '<div class="card"><h3>口座一覧</h3><p>データがありません。</p></div>')
+        return page("口座", '<div class="card"><h3>口座一覧</h3><p>データがありません。</p></div>', msg, err)
     body = f"""<div class="card"><h3>口座一覧</h3>
 <p>{len(by_account)}口座 / 残高合計 <b class="{cls(total)}">{yen(total)}</b> 円</p>
-<div style="overflow-x:auto"><table><tr><th>口座</th><th class="n">残高</th><th>残高の根拠</th><th class="n">件数</th><th>最初の明細</th><th>最後の明細</th></tr>{trs}</table></div></div>"""
-    return page("口座", body)
+<div style="overflow-x:auto"><table><tr><th>口座</th><th class="n">残高</th><th>残高の根拠</th><th class="n">件数</th><th>最初の明細</th><th>最後の明細</th><th>名前の変更</th></tr>{trs}</table></div>
+<p style="font-size:13px;color:#666">他の口座と同じ名前にすると統合します。統合は元に戻せません。</p></div>"""
+    options = "".join(f'<option value="{h(a)}">' for a in sorted(by_account))
+    body += f"""<datalist id="account-names">{options}</datalist>
+<script>
+function confirmMerge(form) {{
+  const name = form.elements["new"].value.trim();
+  if (name === form.elements["old"].value) return false;
+  const names = [...document.querySelectorAll("#account-names option")].map(o => o.value);
+  return !names.includes(name) || confirm("口座「" + form.elements["old"].value + "」を「" + name + "」に統合しますか？元に戻せません。");
+}}
+</script>"""
+    if aliases:
+        items = "".join(
+            f'<tr><td>{h(a["old_name"])}</td><td>{h(a["new_name"])}</td>'
+            f'<td><form class="inline" method="post" action="/accounts/unalias">'
+            f'<input type="hidden" name="old" value="{h(a["old_name"])}"><button>解除</button></form></td></tr>'
+            for a in aliases)
+        body += f"""<div class="card"><h3>取り込み時の読み替え</h3>
+<p style="font-size:13px;color:#666">変更前の名前で取り込んだ明細は、変更後の口座に入ります。解除しても取り込み済みの明細は変わりません。</p>
+<table><tr><th>取り込み時の口座名</th><th>保存先</th><th></th></tr>{items}</table></div>"""
+    return page("口座", body, msg, err)
+
+
+def do_rename_account(fields):
+    old = fields.get("old", "")
+    new = fields.get("new", "").strip()
+    try:
+        # ルールが読めない場合は、明細を変更する前に失敗させる
+        rules = load_rules(CFG["rules"])
+        con = connect(CFG["db"])
+        try:
+            merged = bool(con.execute(
+                "SELECT 1 FROM transactions WHERE account=? LIMIT 1", (new,)).fetchone())
+            rename_account(con, old, new)
+        finally:
+            con.close()
+    except ValueError as e:
+        return accounts_page(str(e), True)
+    key = unicodedata.normalize("NFKC", old).upper()
+    updated = [
+        replace(r, account=unicodedata.normalize("NFKC", new).upper(), account_raw=new)
+        if r.account == key else r
+        for r in rules
+    ]
+    changed = sum(r.account == key for r in rules)
+    if changed:
+        save_rules(CFG["rules"], updated)
+    msg = f"口座「{old}」を「{new}」に{'統合' if merged else '変更'}しました"
+    if changed:
+        msg += f"（ルール{changed}件も更新）"
+    return accounts_page(msg)
+
+
+def do_unalias_account(fields):
+    con = connect(CFG["db"])
+    with con:
+        con.execute("DELETE FROM account_aliases WHERE old_name=?", (fields.get("old", ""),))
+    con.close()
+    return accounts_page("読み替えを解除しました")
 
 
 def _period(q):
@@ -1958,6 +2023,10 @@ class H(BaseHTTPRequestHandler):
         try:
             if self.path == "/import":
                 fields, files = parse_multipart(self.headers, body); self._send(do_import(fields, files))
+            elif self.path in ("/accounts/rename", "/accounts/unalias"):
+                f = {k: v[0] for k, v in parse_qs(body.decode()).items()}
+                action = do_rename_account if self.path == "/accounts/rename" else do_unalias_account
+                self._send(action(f))
             elif self.path == "/category":
                 f = {k: v[0] for k, v in parse_qs(body.decode()).items()}
                 updated = set_category(f)

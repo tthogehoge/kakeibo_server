@@ -34,6 +34,10 @@ CREATE TABLE IF NOT EXISTS ignored_duplicate_groups(
   group_key TEXT PRIMARY KEY,
   ignored_at TEXT DEFAULT CURRENT_TIMESTAMP
 );
+CREATE TABLE IF NOT EXISTS account_aliases(
+  old_name TEXT PRIMARY KEY,
+  new_name TEXT NOT NULL
+);
 """
 
 
@@ -61,8 +65,34 @@ def _uid(account, t: Tx, n: int) -> str:
     return hashlib.sha1(s.encode()).hexdigest()
 
 
+def rename_account(con, old: str, new: str) -> None:
+    """口座名を変更する。new が既存の口座なら統合する。"""
+    if not new:
+        raise ValueError("新しい口座名を入力してください")
+    if old == new:
+        raise ValueError("新しい口座名が変更前と同じです")
+    with con:
+        if not con.execute("SELECT 1 FROM transactions WHERE account=? LIMIT 1", (old,)).fetchone():
+            raise ValueError(f"口座「{old}」がありません")
+        # UIDは変えないので、同じファイルを再取り込みしても重複しない
+        con.execute("UPDATE transactions SET account=? WHERE account=?", (new, old))
+        con.execute(
+            "INSERT OR IGNORE INTO deleted_transaction_keys(account,date,amount,balance) "
+            "SELECT ?,date,amount,balance FROM deleted_transaction_keys WHERE account=?",
+            (new, old))
+        con.execute("DELETE FROM deleted_transaction_keys WHERE account=?", (old,))
+        # new は実在の口座になるので読み替え対象から外し、old を指す読み替えは付け替える
+        con.execute("DELETE FROM account_aliases WHERE old_name=?", (new,))
+        con.execute("UPDATE account_aliases SET new_name=? WHERE new_name=?", (new, old))
+        con.execute("INSERT OR REPLACE INTO account_aliases(old_name,new_name) VALUES(?,?)", (old, new))
+
+
 def insert_many(con, account: str, txs: list[Tx], categorize, source: str = "") -> tuple[int, int]:
     seen, added, skipped = Counter(), 0, 0
+    alias = con.execute(
+        "SELECT new_name FROM account_aliases WHERE old_name=?", (account,)
+    ).fetchone()
+    name = alias[0] if alias else account
     for t in txs:
         k = (t.date, t.amount, t.description)
         seen[k] += 1
@@ -73,7 +103,7 @@ def insert_many(con, account: str, txs: list[Tx], categorize, source: str = "") 
             skipped += 1
             continue
         if t.balance is not None:
-            identity = (account, t.date.isoformat(), t.amount, t.balance)
+            identity = (name, t.date.isoformat(), t.amount, t.balance)
             if con.execute(
                 "SELECT 1 FROM transactions "
                 "WHERE account=? AND date=? AND amount=? AND balance=? LIMIT 1",
@@ -88,8 +118,8 @@ def insert_many(con, account: str, txs: list[Tx], categorize, source: str = "") 
         cur = con.execute(
             "INSERT OR IGNORE INTO transactions(uid,account,date,description,amount,balance,category,source)"
             " VALUES(?,?,?,?,?,?,?,?)",
-            (uid, account, t.date.isoformat(), t.description,
-             t.amount, t.balance, categorize(t, account), source))
+            (uid, name, t.date.isoformat(), t.description,
+             t.amount, t.balance, categorize(t, name), source))
         if cur.rowcount: added += 1
         else: skipped += 1
     con.commit()
