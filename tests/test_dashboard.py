@@ -482,6 +482,19 @@ class DashboardTest(unittest.TestCase):
         rules = load_rules(rules_path)
         self.assertEqual((rules[0].day_from, rules[0].day_to), (5, 10))
 
+    def test_each_view_links_to_transactions_of_its_period(self):
+        cases = (
+            ({}, "/transactions", "/transactions?year=2024"),
+            ({"year": ["2024"]}, "/transactions?year=2024", "/transactions?month=2024-05"),
+            ({"year": ["2024"], "month": ["2024-01"]}, "/transactions?month=2024-01",
+             "/transactions?month=2024-01&amp;day=2024-01-15"),
+        )
+        for query, period_url, row_url in cases:
+            with self.subTest(query=query):
+                html = web.dashboard(query)
+                self.assertIn(f'<a href="{period_url}">この期間の明細 →</a>', html)
+                self.assertIn(f'<a href="{row_url}">明細</a>', html)
+
     def test_search_category_change_from_bonus_to_dividend(self):
         con = connect(self.db_path)
         con.execute(

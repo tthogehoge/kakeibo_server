@@ -51,6 +51,7 @@ CSS = """
 body{font-family:system-ui,"Hiragino Sans","Yu Gothic",sans-serif;margin:0;background:#f5f6f8;color:#222}
 header{background:#1f3a5f;color:#fff;padding:12px 24px;display:flex;gap:24px;align-items:center}
 header a{color:#cfe0ff;text-decoration:none}header a:hover{color:#fff}header b{font-size:18px;margin-right:12px}
+.card-head{display:flex;justify-content:space-between;align-items:baseline;gap:12px;flex-wrap:wrap}.card-head a{font-size:14px}
 main{max-width:1100px;margin:20px auto;padding:0 16px}
 .card{background:#fff;border-radius:8px;padding:16px 20px;margin-bottom:16px;box-shadow:0 1px 3px #0001}
 table{border-collapse:collapse;width:100%}th,td{padding:6px 10px;border-bottom:1px solid #eee;text-align:left;font-size:14px}
@@ -103,6 +104,11 @@ document.addEventListener("mouseover",e=>{{const el=e.target.closest(".pie-slice
 document.addEventListener("mousemove",e=>{{if(pieTooltip.style.display==="none")return;pieTooltip.style.left=(e.clientX+12)+"px";pieTooltip.style.top=(e.clientY+12)+"px"}});
 document.addEventListener("mouseout",e=>{{if(e.target.closest(".pie-slice"))pieTooltip.style.display="none"}});
 </script></html>"""
+
+
+def period_heading(title, url):
+    """見出しの右側に、対象期間の明細へのリンクを付ける。"""
+    return f'<div class="card-head"><h3>{h(title)}</h3><a href="{h(url)}">この期間の明細 →</a></div>'
 
 
 def bar_chart(rows):
@@ -385,12 +391,16 @@ def dashboard(q):
     for r in reversed(rows):
         if view == "all":
             link = f"/?year={r['m']}"
+            detail = f"/transactions?year={r['m']}"
         elif view == "month":
             link = f"/?year={selected_year}&month={r['m']}"
+            detail = f"/transactions?month={r['m']}"
         else:
-            link = f"/transactions?month={selected_month}&day={r['m']}"
+            link = detail = f"/transactions?month={selected_month}&day={r['m']}"
         trs += f'<tr><td><a href="{link}">{r["m"]}</a></td><td class="n pos">{yen(r["inc"] or 0)}</td>' \
-               f'<td class="n neg">{yen(r["exp"] or 0)}</td><td class="n {cls(r["net"])}">{yen(r["net"])}</td></tr>'
+               f'<td class="n neg">{yen(r["exp"] or 0)}</td><td class="n {cls(r["net"])}">{yen(r["net"])}</td>' \
+               f'<td><a href="{h(detail)}">明細</a></td></tr>'
+    period_url = f"/transactions?{category_filter}" if category_filter else "/transactions"
     category_query = f"{category_filter}&" if category_filter else ""
     crow = "".join(f'<tr><td><a href="/transactions?{category_query}{urlencode({"category": c["category"] or ""})}">'
                    f'{h(c["category"] or "")}</a></td>'
@@ -399,7 +409,7 @@ def dashboard(q):
     breakdown = ""
     if view in ("month", "day"):
         pie_year = selected_year if view == "month" else ""
-        breakdown = f"""<div class="card"><h3>{h(category_scope)} の収入・支出内訳</h3>
+        breakdown = f"""<div class="card">{period_heading(f"{category_scope} の収入・支出内訳", period_url)}
 <div class="pie-grid">
 <div class="pie-card"><h4>収入内訳</h4>{pie_chart(income_items, selected_month, pie_year)}</div>
 <div class="pie-card"><h4>支出内訳</h4>{pie_chart(expense_items, selected_month, pie_year)}</div>
@@ -410,7 +420,7 @@ def dashboard(q):
         asset_scope = f"{selected_year}年"
     else:
         asset_scope = "全期間"
-    asset_section = f"""<div class="card"><h3>資産推移（{asset_scope}）</h3>
+    asset_section = f"""<div class="card">{period_heading(f"資産推移（{asset_scope}）", period_url)}
 <div class="asset-summary"><span>最新資産 <strong class="{cls(asset_current)}">{yen(asset_current)}円</strong></span>
 <span>前期間比 <strong class="{cls(asset_change)}">{'+' if asset_change > 0 else ''}{yen(asset_change)}円</strong></span></div>
 {asset_chart(asset_rows)}</div>"""
@@ -419,11 +429,11 @@ def dashboard(q):
         else f"{selected_year}年 月別収支" if view == "month"
         else f"{selected_month} 日別収支"
     )
-    body = f"""<div class="card"><h3>{heading}</h3>{control}{bar_chart(rows)}
-<table><tr><th>{table_label}</th><th class="n">収入</th><th class="n">支出</th><th class="n">差引</th></tr>{trs}</table></div>
+    body = f"""<div class="card">{period_heading(heading, period_url)}{control}{bar_chart(rows)}
+<table><tr><th>{table_label}</th><th class="n">収入</th><th class="n">支出</th><th class="n">差引</th><th>明細</th></tr>{trs}</table></div>
 {breakdown}
 {asset_section}
-<div class="card"><h3>カテゴリ別支出（{category_scope}）</h3>
+<div class="card">{period_heading(f"カテゴリ別支出（{category_scope}）", period_url)}
 <table>{crow or "<tr><td>データなし</td></tr>"}</table></div>"""
     con.close()
     return page("ダッシュボード", body)
