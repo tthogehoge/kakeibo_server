@@ -47,6 +47,37 @@ class TransactionPeriodTest(unittest.TestCase):
         self.assertIn("501件", html)
         self.assertIn("-5,010", html)
 
+    def test_pages_show_rows_beyond_first_500(self):
+        first = web.transactions({"year": ["2024"]})
+        self.assertIn("次の500件", first)
+        self.assertIn("page=2", first)
+        self.assertNotIn('/transaction/edit?id=2"', first)
+
+        second = web.transactions({"year": ["2024"], "page": ["2"]})
+        self.assertIn('/transaction/edit?id=2"', second)
+        self.assertNotIn('/transaction/edit?id=502"', second)
+        self.assertIn("前の500件", second)
+        self.assertIn("page=1", second)
+        self.assertIn("2 / 2ページ", second)
+        self.assertNotIn('data-next-page="true">次の500件', second)
+
+    def test_infinite_scroll_loads_next_page(self):
+        html = web.transactions({"year": ["2024"]})
+        self.assertIn('id="transaction-rows"', html)
+        self.assertIn('id="transaction-pagination"', html)
+        self.assertIn('data-next-page="true"', html)
+        self.assertIn('window.addEventListener("scroll"', html)
+        self.assertIn("loadNextTransactions()", html)
+        self.assertIn("new DOMParser()", html)
+        self.assertIn('document.addEventListener("change"', html)
+
+    def test_pagination_keeps_filters(self):
+        html = web.transactions({"year": ["2024"], "account": ["bank"], "q": ["test"]})
+        self.assertIn(
+            "/transactions?year=2024&amp;account=bank&amp;q=test&amp;page=2",
+            html,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

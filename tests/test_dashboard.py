@@ -63,6 +63,27 @@ class DashboardTest(unittest.TestCase):
         self.assertEqual(html.count('aria-label="カテゴリ別円グラフ"'), 2)
         self.assertIn("/transactions?year=2024&category=", html)
 
+    def test_year_unclassified_income_link_shows_empty_categories(self):
+        con = connect(self.db_path)
+        con.executemany(
+            "INSERT INTO transactions(uid,account,date,description,amount,category) "
+            "VALUES(?,?,?,?,?,?)",
+            [
+                ("year-unclassified-null", "bank", "2024-02-01", "null income", 1000, None),
+                ("year-unclassified-empty", "bank", "2024-02-02", "empty income", 2000, ""),
+            ],
+        )
+        con.commit()
+        con.close()
+
+        html = web.dashboard({"year": ["2024"]})
+        self.assertIn("category=%E6%9C%AA%E5%88%86%E9%A1%9E", html)
+        filtered = web.transactions({"year": ["2024"], "category": ["未分類"]})
+        self.assertIn("2件 /", filtered)
+        self.assertIn("null income", filtered)
+        self.assertIn("empty income", filtered)
+        self.assertNotIn("<td>test</td>", filtered)
+
     def test_month_selection_shows_daily_view(self):
         html = web.dashboard({"year": ["2024"], "month": ["2024-01"]})
         self.assertIn("2024-01 日別収支", html)
@@ -340,6 +361,36 @@ class DashboardTest(unittest.TestCase):
         self.assertEqual(cats["店A"], "食費")
         self.assertEqual(cats["店C"], "食費")
         self.assertEqual(cats["店B"], "食費")  # もともと食費
+
+    def test_empty_category_filter_in_transactions_and_search(self):
+        con = connect(self.db_path)
+        con.executemany(
+            "INSERT INTO transactions(uid,account,date,description,amount,category) "
+            "VALUES(?,?,?,?,?,?)",
+            [
+                ("empty-null", "A銀行", "2024-03-01", "空カテゴリNULL", -100, None),
+                ("empty-string", "A銀行", "2024-03-02", "空カテゴリ空文字", -200, ""),
+                ("labeled-unclassified", "A銀行", "2024-03-03", "未分類ラベル", -300, "未分類"),
+            ],
+        )
+        con.commit()
+        con.close()
+
+        html = web.transactions({"category": [web.EMPTY_CATEGORY]})
+        self.assertIn('<option value="__empty__" selected>空</option>', html)
+        self.assertIn("2件 /", html)
+        self.assertIn("空カテゴリNULL", html)
+        self.assertIn("空カテゴリ空文字", html)
+        self.assertNotIn("未分類ラベル", html)
+        self.assertNotIn("<td>test</td>", html)
+
+        search = web.search_page({"filter_category": [web.EMPTY_CATEGORY]})
+        self.assertIn('<option value="__empty__" selected>空</option>', search)
+        self.assertIn("カテゴリ「空」", search)
+        self.assertIn("2件 /", search)
+        self.assertIn("空カテゴリNULL", search)
+        self.assertIn("空カテゴリ空文字", search)
+        self.assertNotIn("未分類ラベル", search)
 
     def test_search_page_and_rule_with_day_account(self):
         from datetime import date

@@ -42,6 +42,7 @@ def reload_categories():
 
 # 直近で選んだカテゴリ（明細にカテゴリが無いときの検索ページ初期値）
 LAST_CATEGORY = ""
+EMPTY_CATEGORY = "__empty__"
 
 
 def remember_category(cat: str) -> None:
@@ -82,6 +83,8 @@ def cls(n): return "pos" if n is not None and n > 0 else "neg" if n is not None 
 
 
 def category_label(category):
+    if category == EMPTY_CATEGORY:
+        return "空"
     parent = _CATS["parent_of"].get(category)
     return f"{parent} / {category}" if parent else category
 
@@ -617,17 +620,34 @@ def transactions(q, msg=""):
                        (day, "substr(date,1,10)"), (g("account"), "account")):
         if value: sql += f" AND {col}=?"; args.append(value)
     if g("q"): sql += " AND description LIKE ?"; args.append(f"%{g('q')}%")
-    if g("category"):
+    if g("category") == EMPTY_CATEGORY:
+        sql += " AND (category IS NULL OR category='')"
+    elif g("category"):
         children = _CATS["subcategories"].get(_CATS["kind_of"].get(g("category"), ""), {})
         descendants = children.get(g("category"), [])
         if descendants:
             values = [g("category")] + descendants
             sql += " AND category IN (" + ",".join("?" for _ in values) + ")"
             args.extend(values)
+        elif g("category") in ("未分類", "収入(未分類)"):
+            # 空・NULL も未分類扱い
+            sql += " AND (category=? OR category IS NULL OR category='')"
+            args.append(g("category"))
         else:
             sql += " AND category=?"; args.append(g("category"))
     count, total = con.execute("SELECT COUNT(*), COALESCE(SUM(amount),0) " + sql, args).fetchone()
-    rows = con.execute("SELECT * " + sql + " ORDER BY date DESC, id DESC LIMIT 500", args).fetchall()
+    page_size = 500
+    try:
+        page_number = max(1, int(g("page") or 1))
+    except (TypeError, ValueError):
+        page_number = 1
+    page_count = max(1, (count + page_size - 1) // page_size)
+    page_number = min(page_number, page_count)
+    offset = (page_number - 1) * page_size
+    rows = con.execute(
+        "SELECT * " + sql + " ORDER BY date DESC, id DESC LIMIT ? OFFSET ?",
+        args + [page_size, offset],
+    ).fetchall()
     accts = [r[0] for r in con.execute("SELECT DISTINCT account FROM transactions")]
     orphans = [r[0] for r in con.execute("SELECT DISTINCT category FROM transactions")
                if r[0] and r[0] not in CATS]
@@ -637,6 +657,22 @@ def transactions(q, msg=""):
         f'{h(category_label(v) if name == "category" else v)}</option>' for v in vals) + "</select>"
     name_jp = {"account": "口座", "category": "カテゴリ"}
     back = h(urlencode({k: v[0] for k, v in q.items()}))
+    page_params = {k: v[0] for k, v in q.items() if k != "page"}
+
+    def page_link(target, text, next_page=False):
+        params = {**page_params, "page": str(target)}
+        next_attr = ' data-next-page="true"' if next_page else ""
+        return f'<a href="/transactions?{h(urlencode(params))}"{next_attr}>{text}</a>'
+
+    pagination = ""
+    if page_count > 1:
+        links = []
+        if page_number > 1:
+            links.append(page_link(page_number - 1, "← 前の500件"))
+        links.append(f"<span>{page_number} / {page_count}ページ</span>")
+        if page_number < page_count:
+            links.append(page_link(page_number + 1, "次の500件 →", True))
+        pagination = '<p class="pagination">' + " ".join(links) + "</p>"
     trs = ""
     for r in rows:
         co = "".join(
@@ -679,42 +715,84 @@ def transactions(q, msg=""):
                 f'<button type="submit">削除</button></form> '
                 f'<a href="/search?{sq}">検索</a></td></tr>')
     body = f"""<div class="card"><form class="filters" method="get">
-{_period_controls(con, q, year, month, day)}{sel(g('account'), accts, 'account')}{sel(g('category'), catall, 'category')}
+{_period_controls(con, q, year, month, day)}{sel(g('account'), accts, 'account')}{sel(g('category'), [EMPTY_CATEGORY] + catall, 'category')}
 <input name="q" placeholder="摘要を検索" value="{h(g('q'))}"><button>絞り込み</button> <a href="/transactions">クリア</a></form>
-<p>{count}件 / 合計 <b class="{cls(total)}">{yen(total)}</b> 円（一覧の表示は最大500件）</p>
+<p>{count}件 / 合計 <b class="{cls(total)}">{yen(total)}</b> 円（500件ずつ表示）</p>
 <p style="font-size:13px;color:#666">「検索」で同口座・同摘要の明細を全期間から開き、金額に応じて収支区分も選択します。給与・賞与などは検索画面で「毎月の日」に幅を付けてルール登録できます。</p>
-<table><tr><th>日付</th><th>口座</th><th>摘要</th><th class="n">金額</th><th>カテゴリ</th></tr>{trs}</table></div>
+<table><thead><tr><th>日付</th><th>口座</th><th>摘要</th><th class="n">金額</th><th>カテゴリ</th></tr></thead><tbody id="transaction-rows">{trs}</tbody></table>
+<div id="transaction-pagination">{pagination}</div>
+<span id="transaction-scroll-status" role="status" aria-live="polite"></span></div>
 <script>
-document.querySelectorAll(".transaction-category-form").forEach(form => {{
-  const select = form.querySelector('select[name="category"]');
+document.addEventListener("change", async event => {{
+  const select = event.target;
+  if (!select.matches('.transaction-category-form select[name="category"]')) return;
+  const form = select.closest("form");
   const cell = form.closest("td");
   const status = cell.querySelector(".category-save-status");
-  select.addEventListener("change", async () => {{
-    const previous = select.dataset.savedCategory;
-    const body = new URLSearchParams(new FormData(form));
-    select.disabled = true;
-    status.classList.remove("error");
-    status.textContent = "保存中...";
-    try {{
-      const response = await fetch(form.action, {{
-        method: "POST",
-        headers: {{ "Accept": "application/json" }},
-        body: body
-      }});
-      const result = response.headers.get("content-type")?.includes("application/json")
-        ? await response.json() : {{}};
-      if (!response.ok) throw new Error(result.error || "カテゴリを保存できませんでした");
-      select.dataset.savedCategory = select.value;
-      status.textContent = "保存しました";
-    }} catch (error) {{
-      select.value = previous;
-      status.textContent = "保存できませんでした: " +
-        (error instanceof Error ? error.message : String(error));
-      status.classList.add("error");
-    }} finally {{
-      select.disabled = false;
-    }}
-  }});
+  const previous = select.dataset.savedCategory;
+  const body = new URLSearchParams(new FormData(form));
+  select.disabled = true;
+  status.classList.remove("error");
+  status.textContent = "保存中...";
+  try {{
+    const response = await fetch(form.action, {{
+      method: "POST",
+      headers: {{ "Accept": "application/json" }},
+      body: body
+    }});
+    const result = response.headers.get("content-type")?.includes("application/json")
+      ? await response.json() : {{}};
+    if (!response.ok) throw new Error(result.error || "カテゴリを保存できませんでした");
+    select.dataset.savedCategory = select.value;
+    status.textContent = "保存しました";
+  }} catch (error) {{
+    select.value = previous;
+    status.textContent = "保存できませんでした: " +
+      (error instanceof Error ? error.message : String(error));
+    status.classList.add("error");
+  }} finally {{
+    select.disabled = false;
+  }}
+}});
+
+const transactionRows = document.getElementById("transaction-rows");
+const transactionPagination = document.getElementById("transaction-pagination");
+const transactionScrollStatus = document.getElementById("transaction-scroll-status");
+let loadingTransactions = false;
+
+async function loadNextTransactions() {{
+  const nextLink = transactionPagination.querySelector('a[data-next-page="true"]');
+  if (!nextLink || loadingTransactions) return;
+  const nextUrl = new URL(nextLink.href);
+  loadingTransactions = true;
+  transactionScrollStatus.textContent = "次の500件を読み込んでいます...";
+  try {{
+    const response = await fetch(nextUrl, {{ headers: {{ "Accept": "text/html" }} }});
+    if (!response.ok) throw new Error(`HTTP ${{response.status}}`);
+    const html = await response.text();
+    const doc = new DOMParser().parseFromString(html, "text/html");
+    const newRows = doc.querySelectorAll("#transaction-rows tr");
+    if (!newRows.length) throw new Error("次の明細がありません");
+    newRows.forEach(row => transactionRows.appendChild(document.importNode(row, true)));
+    const nextPagination = doc.getElementById("transaction-pagination");
+    if (nextPagination) transactionPagination.innerHTML = nextPagination.innerHTML;
+    window.history.replaceState({{}}, "", nextUrl.pathname + nextUrl.search);
+    document.querySelectorAll('input[name="back"]').forEach(input => {{
+      input.value = nextUrl.search.slice(1);
+    }});
+    transactionScrollStatus.textContent = "";
+  }} catch (error) {{
+    transactionScrollStatus.textContent = "次の明細を読み込めませんでした: " +
+      (error instanceof Error ? error.message : String(error));
+  }} finally {{
+    loadingTransactions = false;
+  }}
+}}
+
+window.addEventListener("scroll", () => {{
+  if (window.innerHeight + window.scrollY >= document.documentElement.scrollHeight - 300) {{
+    return loadNextTransactions();
+  }}
 }});
 </script>"""
     return page("明細", body, msg)
@@ -1480,7 +1558,9 @@ def _search_filters(q):
         sql += " AND amount>0"
     elif direction == "expense":
         sql += " AND amount<0"
-    if filter_category:
+    if filter_category == EMPTY_CATEGORY:
+        sql += " AND (category IS NULL OR category='')"
+    elif filter_category:
         children = _CATS["subcategories"].get(_CATS["kind_of"].get(filter_category, ""), {})
         descendants = children.get(filter_category, [])
         if descendants:
@@ -1604,7 +1684,7 @@ def search_page(q, msg="", err=False):
         '<option value="">カテゴリ: すべて</option>'
         + "".join(
             f'<option value="{h(c)}"{" selected" if c == filter_cat else ""}>'
-            f'{h(category_label(c))}</option>' for c in catall
+            f'{h(category_label(c))}</option>' for c in [EMPTY_CATEGORY] + catall
         )
     )
     form = f"""<div class="card"><h3>検索</h3>
