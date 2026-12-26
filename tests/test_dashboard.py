@@ -142,6 +142,32 @@ class DashboardTest(unittest.TestCase):
         self.assertNotIn("datalist", html)
         self.assertNotIn("自由入力", html)
 
+    def test_transaction_category_change_updates_without_form_submit(self):
+        con = connect(self.db_path)
+        cursor = con.execute(
+            "INSERT INTO transactions(uid,account,date,description,amount,category) "
+            "VALUES(?,?,?,?,?,?)",
+            ("category-async", "A銀行", "2024-01-10", "買い物", -100, "食費"),
+        )
+        tx_id = cursor.lastrowid
+        con.commit()
+        con.close()
+
+        html = web.transactions({})
+        self.assertIn('class="inline transaction-category-form"', html)
+        self.assertIn('class="transaction-category-label"', html)
+        self.assertIn('fetch(form.action', html)
+        self.assertNotIn('onchange="this.form.submit()"', html)
+
+        self.assertTrue(web.set_category({"id": str(tx_id), "category": "娯楽"}))
+        self.assertFalse(web.set_category({"id": "999999", "category": "娯楽"}))
+        con = connect(self.db_path)
+        category = con.execute(
+            "SELECT category FROM transactions WHERE id=?", (tx_id,)
+        ).fetchone()[0]
+        con.close()
+        self.assertEqual(category, "娯楽")
+
 
 
     def test_search_uses_last_category_when_row_has_none(self):
@@ -174,6 +200,11 @@ class DashboardTest(unittest.TestCase):
             "VALUES(?,?,?,?,?,?)",
             ("sr1", "A銀行", "2024-01-25", "給与振込", 100, "給与"),
         )
+        con.execute(
+            "INSERT INTO transactions(uid,account,date,description,amount,category) "
+            "VALUES(?,?,?,?,?,?)",
+            ("sr2", "A銀行", "2024-01-24", "コンビニ", -100, "食費"),
+        )
         con.commit()
         con.close()
         html = web.transactions({})
@@ -188,6 +219,20 @@ class DashboardTest(unittest.TestCase):
         # 明細にカテゴリがあれば検索リンクにも載せる
         self.assertIn("category=", html)
         self.assertIn("%E7%B5%A6%E4%B8%8E", html)  # 給与 URL-encoded
+        self.assertIn("direction=income", html)
+        self.assertIn("direction=expense", html)
+        income_search = web.search_page({
+            "account": ["A銀行"], "q": ["給与振込"], "direction": ["income"],
+        })
+        expense_search = web.search_page({
+            "account": ["A銀行"], "q": ["コンビニ"], "direction": ["expense"],
+        })
+        self.assertIn('<option value="income" selected>収入</option>', income_search)
+        self.assertIn('<option value="expense" selected>支出</option>', expense_search)
+        self.assertIn("給与振込", income_search)
+        self.assertNotIn("コンビニ", income_search)
+        self.assertIn("コンビニ", expense_search)
+        self.assertNotIn("給与振込", expense_search)
 
     def test_unclassified_transaction_search_uses_last_category(self):
         con = connect(self.db_path)
@@ -346,7 +391,7 @@ class DashboardTest(unittest.TestCase):
         html = web.do_search_rule({
             "category": ["給与"],
             "edit_index": ["0"],
-            "q": ["新KW"], "account": [""], "day_from": [""], "day_to": [""],
+            "q": ["新KW"], "account": [""], "day_from": ["20"], "day_to": ["24"],
             "date_from": [""], "date_to": [""],
         })
         self.assertIn("更新しました", html)
@@ -354,6 +399,46 @@ class DashboardTest(unittest.TestCase):
         self.assertEqual(len(rules), 1)
         self.assertEqual(rules[0].keyword_raw, "新KW")
         self.assertEqual(rules[0].category, "給与")
+        self.assertEqual((rules[0].day_from, rules[0].day_to), (20, 24))
+
+    def test_rule_edit_index_survives_search_refresh(self):
+        rules_path = Path(self.tmp.name) / "rules.toml"
+        old_rules = web.CFG["rules"]
+        old_last_category = web.LAST_CATEGORY
+        rules_path.write_text(
+            '[[rule]]\nkeyword = "給与"\ncategory = "食費"\n',
+            encoding="utf-8",
+        )
+        web.CFG["rules"] = str(rules_path)
+        web.remember_category("娯楽")
+        html = web.search_page({
+            "q": ["給与"], "edit": ["0"], "day_from": ["20"], "day_to": ["24"],
+        })
+        self.assertIn('name="edit" value="0"', html)
+        self.assertIn('name="category" value="食費"', html)
+        self.assertIn('name="edit_index" value="0"', html)
+        self.assertIn("ルールを更新", html)
+        self.assertRegex(html, r'<option value="食費" selected>食費</option>')
+        self.assertNotRegex(html, r'<option value="娯楽" selected>')
+        web.CFG["rules"] = old_rules
+        web.LAST_CATEGORY = old_last_category
+
+    def test_rule_edit_rejects_day_out_of_range(self):
+        from kakeibo.categorize import load_rules
+        rules_path = Path(self.tmp.name) / "rules.toml"
+        rules_path.write_text(
+            '[[rule]]\nkeyword = "旧KW"\ncategory = "食費"\nday_from = 5\nday_to = 10\n',
+            encoding="utf-8",
+        )
+        web.CFG["rules"] = str(rules_path)
+        html = web.do_search_rule({
+            "category": ["食費"], "edit_index": ["0"], "q": ["旧KW"],
+            "account": [""], "day_from": ["32"], "day_to": [""],
+            "date_from": [""], "date_to": [""],
+        })
+        self.assertIn("毎月の日は1〜31で指定してください", html)
+        rules = load_rules(rules_path)
+        self.assertEqual((rules[0].day_from, rules[0].day_to), (5, 10))
 
     def test_search_category_change_from_bonus_to_dividend(self):
         con = connect(self.db_path)

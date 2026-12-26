@@ -4,7 +4,7 @@ from pathlib import Path
 from .profile import load_profiles
 from .parse import parse_file
 from .db import connect, insert_many
-from .categorize import load_rules, make_categorizer
+from .categorize import load_categories, load_rules, make_categorizer
 
 
 def cmd_import(a):
@@ -22,15 +22,20 @@ def cmd_import(a):
 
 def cmd_list(a):
     con = connect(a.db)
+    categories = load_categories(a.categories)
     q, args = "SELECT * FROM transactions WHERE 1=1", []
     if a.month: q += " AND substr(date,1,7)=?"; args.append(a.month)
     if a.account: q += " AND account=?"; args.append(a.account)
     for r in con.execute(q + " ORDER BY date,id", args):
-        print(f"{r['date']}  {r['account']:<10} {r['amount']:>10,}  {r['category']:<10} {r['description']}")
+        category = r["category"] or ""
+        parent = categories["parent_of"].get(category)
+        label = f"{parent} / {category}" if parent else category
+        print(f"{r['date']}  {r['account']:<10} {r['amount']:>10,}  {label:<16} {r['description']}")
 
 
 def cmd_summary(a):
     con = connect(a.db)
+    categories = load_categories(a.categories)
     print("== 月別 収支 ==")
     for r in con.execute("SELECT substr(date,1,7) m, SUM(CASE WHEN amount>0 THEN amount END) inc,"
                          " SUM(CASE WHEN amount<0 THEN amount END) exp, SUM(amount) net"
@@ -39,8 +44,13 @@ def cmd_summary(a):
     print("== カテゴリ別 支出 ==")
     q, args = "SELECT category, SUM(amount) s FROM transactions WHERE amount<0", []
     if a.month: q += " AND substr(date,1,7)=?"; args.append(a.month)
+    totals = {}
     for r in con.execute(q + " GROUP BY category ORDER BY s", args):
-        print(f"{r['category']:<12}{r['s']:>12,}")
+        category = r["category"] or "未分類"
+        parent = categories["parent_of"].get(category, category)
+        totals[parent] = totals.get(parent, 0) + r["s"]
+    for category, amount in sorted(totals.items(), key=lambda item: item[1]):
+        print(f"{category:<12}{amount:>12,}")
 
 
 def main(argv=None):
@@ -48,6 +58,7 @@ def main(argv=None):
     ap.add_argument("--db", default=os.environ.get("KAKEIBO_DB", "kakeibo.db"))
     ap.add_argument("--profiles", default="profiles")
     ap.add_argument("--rules", default="rules.toml")
+    ap.add_argument("--categories", default="categories.toml")
     sp = ap.add_subparsers(required=True)
     s = sp.add_parser("import"); s.add_argument("bank"); s.add_argument("files", nargs="+"); s.set_defaults(fn=cmd_import)
     s = sp.add_parser("list"); s.add_argument("--month"); s.add_argument("--account"); s.set_defaults(fn=cmd_list)

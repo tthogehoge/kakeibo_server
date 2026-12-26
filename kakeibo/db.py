@@ -19,6 +19,21 @@ CREATE TABLE IF NOT EXISTS transactions(
   imported_at TEXT DEFAULT CURRENT_TIMESTAMP
 );
 CREATE INDEX IF NOT EXISTS idx_tx_date ON transactions(date);
+CREATE TABLE IF NOT EXISTS deleted_transactions(
+  uid TEXT PRIMARY KEY,
+  deleted_at TEXT DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS deleted_transaction_keys(
+  account TEXT NOT NULL,
+  date TEXT NOT NULL,
+  amount INTEGER NOT NULL,
+  balance INTEGER NOT NULL,
+  PRIMARY KEY(account, date, amount, balance)
+);
+CREATE TABLE IF NOT EXISTS ignored_duplicate_groups(
+  group_key TEXT PRIMARY KEY,
+  ignored_at TEXT DEFAULT CURRENT_TIMESTAMP
+);
 """
 
 
@@ -51,10 +66,29 @@ def insert_many(con, account: str, txs: list[Tx], categorize, source: str = "") 
     for t in txs:
         k = (t.date, t.amount, t.description)
         seen[k] += 1
+        uid = _uid(account, t, seen[k])
+        if con.execute(
+            "SELECT 1 FROM deleted_transactions WHERE uid=?", (uid,)
+        ).fetchone():
+            skipped += 1
+            continue
+        if t.balance is not None:
+            identity = (account, t.date.isoformat(), t.amount, t.balance)
+            if con.execute(
+                "SELECT 1 FROM transactions "
+                "WHERE account=? AND date=? AND amount=? AND balance=? LIMIT 1",
+                identity,
+            ).fetchone() or con.execute(
+                "SELECT 1 FROM deleted_transaction_keys "
+                "WHERE account=? AND date=? AND amount=? AND balance=?",
+                identity,
+            ).fetchone():
+                skipped += 1
+                continue
         cur = con.execute(
             "INSERT OR IGNORE INTO transactions(uid,account,date,description,amount,balance,category,source)"
             " VALUES(?,?,?,?,?,?,?,?)",
-            (_uid(account, t, seen[k]), account, t.date.isoformat(), t.description,
+            (uid, account, t.date.isoformat(), t.description,
              t.amount, t.balance, categorize(t, account), source))
         if cur.rowcount: added += 1
         else: skipped += 1

@@ -1,15 +1,21 @@
 """標準ライブラリのみのWeb UI。  python -m kakeibo.web  → http://127.0.0.1:8000"""
 from __future__ import annotations
-import argparse, tempfile, os, math
+import argparse, tempfile, os, math, json
+from datetime import date
+from dataclasses import replace
+import unicodedata
 from email import message_from_bytes
 from email.policy import HTTP
 from html import escape as h
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs, urlencode
 from .profile import load_profiles
-from .parse import parse_file
+from .parse import Tx, parse_file
 from .db import connect, insert_many
-from .categorize import load_rules, make_categorizer, load_categories, save_categories, add_rule, save_rules, Rule
+from .categorize import (
+    Rule, add_rule, load_categories, load_rules, make_categorizer, matching_rule,
+    save_categories, save_rules,
+)
 
 CFG = {
     "db": os.environ.get("KAKEIBO_DB", "kakeibo.db"),
@@ -63,6 +69,7 @@ form.inline{display:inline}.filters{display:flex;gap:8px;flex-wrap:wrap;margin-b
 .pie-tooltip{position:fixed;z-index:1000;display:none;pointer-events:none;background:#222;color:#fff;padding:7px 10px;border-radius:5px;font-size:13px;line-height:1.5;box-shadow:0 2px 8px #0004;white-space:pre-line}
 .asset-chart{width:100%;overflow-x:auto}.asset-chart svg{max-width:100%;height:auto;min-width:520px}
 .asset-summary{display:flex;gap:24px;flex-wrap:wrap;margin:10px 0}.asset-summary strong{font-size:18px}
+.category-save-status{font-size:12px;margin-left:6px;color:#666}.category-save-status.error{color:#c0392b}
 """
 
 
@@ -70,11 +77,25 @@ def yen(n): return f"{n:,}"
 def cls(n): return "pos" if n is not None and n > 0 else "neg" if n is not None and n < 0 else ""
 
 
+def category_label(category):
+    parent = _CATS["parent_of"].get(category)
+    return f"{parent} / {category}" if parent else category
+
+
+def rollup_category_rows(rows):
+    totals = {}
+    for row in rows:
+        category = row["category"] or "未分類"
+        parent = _CATS["parent_of"].get(category, category)
+        totals[parent] = totals.get(parent, 0) + row["s"]
+    return [{"category": category, "s": amount} for category, amount in totals.items()]
+
+
 def page(title, body, msg="", err=False):
     m = f'<div class="msg{" err" if err else ""}">{h(msg)}</div>' if msg else ""
     return f"""<!doctype html><html lang="ja"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>{h(title)} - 家計簿</title><style>{CSS}</style>
-<header><b>家計簿</b><a href="/">ダッシュボード</a><a href="/transactions">明細</a><a href="/search">検索</a><a href="/categories">カテゴリ</a><a href="/rules">ルール</a><a href="/import">取り込み</a></header>
+<header><b>家計簿</b><a href="/">ダッシュボード</a><a href="/transactions">明細</a><a href="/duplicates">重複候補</a><a href="/search">検索</a><a href="/categories">カテゴリ</a><a href="/rules">ルール</a><a href="/import">取り込み</a></header>
 <main>{m}{body}</main><div id="pie-tooltip" class="pie-tooltip"></div>
 <script>
 const pieTooltip=document.getElementById("pie-tooltip");
@@ -283,7 +304,9 @@ def dashboard(q):
                f"{' AND ' + category_where if selected_year else ''}"
                f"{not_neutral}"
                " GROUP BY category ORDER BY s")
-    cats = con.execute(cat_sql, (category_args if selected_year else ()) + neutral).fetchall()
+    cats = rollup_category_rows(
+        con.execute(cat_sql, (category_args if selected_year else ()) + neutral).fetchall()
+    )
     tot = -sum(c["s"] for c in cats) or 1
     income_items = []
     expense_items = []
@@ -294,7 +317,10 @@ def dashboard(q):
             " GROUP BY category ORDER BY s DESC",
             (sel,) + neutral,
         ).fetchall()
-        income_items = [{"name": r["category"] or "未分類", "value": r["s"]} for r in income_rows]
+        income_items = [
+            {"name": r["category"], "value": r["s"]}
+            for r in rollup_category_rows(income_rows)
+        ]
         expense_items = [{"name": r["category"] or "未分類", "value": -r["s"]} for r in cats]
 
     asset_rows = asset_trend(con, period, selected_year)
@@ -351,48 +377,334 @@ def transactions(q, msg=""):
     g = lambda k: q.get(k, [""])[0]
     sql, args = "SELECT * FROM transactions WHERE 1=1", []
     for k, col in (("month", "substr(date,1,7)"), ("year", "substr(date,1,4)"),
-                   ("account", "account"), ("category", "category")):
+                   ("account", "account")):
         if g(k): sql += f" AND {col}=?"; args.append(g(k))
     if g("q"): sql += " AND description LIKE ?"; args.append(f"%{g('q')}%")
+    if g("category"):
+        children = _CATS["subcategories"].get(_CATS["kind_of"].get(g("category"), ""), {})
+        descendants = children.get(g("category"), [])
+        if descendants:
+            values = [g("category")] + descendants
+            sql += " AND category IN (" + ",".join("?" for _ in values) + ")"
+            args.extend(values)
+        else:
+            sql += " AND category=?"; args.append(g("category"))
     rows = con.execute(sql + " ORDER BY date DESC, id DESC LIMIT 500", args).fetchall()
     accts = [r[0] for r in con.execute("SELECT DISTINCT account FROM transactions")]
     orphans = [r[0] for r in con.execute("SELECT DISTINCT category FROM transactions")
                if r[0] and r[0] not in CATS]
     catall = list(CATS) + sorted(orphans)
     sel = lambda cur, vals, name: f'<select name="{name}"><option value="">{name_jp[name]}: すべて</option>' + "".join(
-        f'<option{" selected" if v == cur else ""}>{h(v)}</option>' for v in vals) + "</select>"
+        f'<option value="{h(v)}"{" selected" if v == cur else ""}>'
+        f'{h(category_label(v) if name == "category" else v)}</option>' for v in vals) + "</select>"
     name_jp = {"account": "口座", "category": "カテゴリ"}
     back = h(urlencode({k: v[0] for k, v in q.items()}))
     trs = ""
     for r in rows:
-        co = "".join(f'<option{" selected" if c == r["category"] else ""}>{h(c)}</option>' for c in catall)
+        co = "".join(
+            f'<option value="{h(c)}"{" selected" if c == r["category"] else ""}>'
+            f'{h(category_label(c))}</option>' for c in catall
+        )
         # 口座・摘要（毎月の日は空）。カテゴリが付いていれば検索ページにも渡す
         sq_params = {
             "account": r["account"] or "",
             "q": r["description"] or "",
         }
+        if r["amount"] > 0:
+            sq_params["direction"] = "income"
+        elif r["amount"] < 0:
+            sq_params["direction"] = "expense"
         category = (r["category"] or "").strip()
         if category not in ("", "未分類", "収入(未分類)"):
             sq_params["category"] = category
         elif LAST_CATEGORY:
             sq_params["category"] = LAST_CATEGORY
         sq = urlencode(sq_params)
+        delete_confirmation = (
+            "この明細を削除しますか？同じ口座・日付・金額・残高の再取り込みを防ぎます。"
+            if r["balance"] is not None
+            else "この明細を削除しますか？残高なしのため摘要が変わると再取り込みされる可能性があります。"
+        )
         trs += (f'<tr><td>{r["date"]}</td><td>{h(r["account"])}</td><td>{h(r["description"])}</td>'
                 f'<td class="n {cls(r["amount"])}">{yen(r["amount"])}</td>'
-                f'<td><form class="inline" method="post" action="/category">'
+                f'<td><span class="transaction-category-label">{h(category_label(r["category"] or ""))}</span><br>'
+                f'<form class="inline transaction-category-form" method="post" action="/category">'
                 f'<input type="hidden" name="id" value="{r["id"]}">'
                 f'<input type="hidden" name="back" value="{back}">'
-                f'<select name="category" onchange="this.form.submit()">{co}</select>'
-                f'</form> '
+                f'<select name="category" data-saved-category="{h(r["category"] or "")}">{co}</select>'
+                f'</form><span class="category-save-status" role="status" aria-live="polite"></span> '
+                f'<a href="/transaction/edit?id={r["id"]}">編集</a> '
+                f'<form class="inline" method="post" action="/transaction/delete" '
+                f'onsubmit="return confirm(\'{h(delete_confirmation)}\')">'
+                f'<input type="hidden" name="id" value="{r["id"]}">'
+                f'<input type="hidden" name="back" value="{back}">'
+                f'<button type="submit">削除</button></form> '
                 f'<a href="/search?{sq}">検索</a></td></tr>')
     total = sum(r["amount"] for r in rows)
     body = f"""<div class="card"><form class="filters" method="get">
 <input type="month" name="month" value="{h(g('month'))}">{sel(g('account'), accts, 'account')}{sel(g('category'), catall, 'category')}
 <input name="q" placeholder="摘要を検索" value="{h(g('q'))}"><button>絞り込み</button> <a href="/transactions">クリア</a></form>
 <p>{len(rows)}件 / 合計 <b class="{cls(total)}">{yen(total)}</b> 円（最大500件表示）</p>
-<p style="font-size:13px;color:#666">「検索」で同口座・同摘要の明細を全期間から開きます。給与・賞与などは検索画面で「毎月の日」に幅を付けてルール登録できます。</p>
-<table><tr><th>日付</th><th>口座</th><th>摘要</th><th class="n">金額</th><th>カテゴリ</th></tr>{trs}</table></div>"""
+<p style="font-size:13px;color:#666">「検索」で同口座・同摘要の明細を全期間から開き、金額に応じて収支区分も選択します。給与・賞与などは検索画面で「毎月の日」に幅を付けてルール登録できます。</p>
+<table><tr><th>日付</th><th>口座</th><th>摘要</th><th class="n">金額</th><th>カテゴリ</th></tr>{trs}</table></div>
+<script>
+document.querySelectorAll(".transaction-category-form").forEach(form => {{
+  const select = form.querySelector('select[name="category"]');
+  const cell = form.closest("td");
+  const label = cell.querySelector(".transaction-category-label");
+  const status = cell.querySelector(".category-save-status");
+  select.addEventListener("change", async () => {{
+    const previous = select.dataset.savedCategory;
+    select.disabled = true;
+    status.classList.remove("error");
+    status.textContent = "保存中...";
+    try {{
+      const response = await fetch(form.action, {{
+        method: "POST",
+        headers: {{ "Accept": "application/json" }},
+        body: new URLSearchParams(new FormData(form))
+      }});
+      const result = response.headers.get("content-type")?.includes("application/json")
+        ? await response.json() : {{}};
+      if (!response.ok) throw new Error(result.error || "カテゴリを保存できませんでした");
+      select.dataset.savedCategory = select.value;
+      label.textContent = select.selectedOptions[0].textContent;
+      status.textContent = "保存しました";
+    }} catch (error) {{
+      select.value = previous;
+      status.textContent = "保存できませんでした: " +
+        (error instanceof Error ? error.message : String(error));
+      status.classList.add("error");
+    }} finally {{
+      select.disabled = false;
+    }}
+  }});
+}});
+</script>"""
     return page("明細", body, msg)
+
+
+def _duplicate_description_key(description):
+    value = unicodedata.normalize("NFKC", description or "").casefold()
+    if value.startswith("振込"):
+        value = value[len("振込"):]
+    return "".join(value.split())
+
+
+def _duplicate_descriptions_match(left, right):
+    a, b = _duplicate_description_key(left), _duplicate_description_key(right)
+    if not a or not b:
+        return False
+    shorter, longer = sorted((a, b), key=len)
+    return shorter == longer or (len(shorter) >= 6 and longer.startswith(shorter))
+
+
+def _duplicate_group_key(rows):
+    return json.dumps(
+        sorted(row["uid"] for row in rows), ensure_ascii=False, separators=(",", ":")
+    )
+
+
+def _duplicate_candidate_groups():
+    con = connect(CFG["db"])
+    candidate_rows = con.execute(
+        "SELECT t.* FROM transactions t "
+        "JOIN ("
+        " SELECT account,date,amount FROM transactions "
+        " GROUP BY account,date,amount HAVING COUNT(*) > 1"
+        ") d ON t.account=d.account AND t.date=d.date AND t.amount=d.amount "
+        "ORDER BY t.date DESC,t.account,t.amount,t.balance,t.id"
+    ).fetchall()
+    ignored_group_keys = {
+        row["group_key"] for row in con.execute(
+            "SELECT group_key FROM ignored_duplicate_groups"
+        )
+    }
+    con.close()
+
+    buckets = {}
+    for row in candidate_rows:
+        key = (row["account"], row["date"], row["amount"])
+        buckets.setdefault(key, []).append(dict(row))
+    groups = []
+    for transactions_in_bucket in buckets.values():
+        parents = list(range(len(transactions_in_bucket)))
+
+        def find(index):
+            while parents[index] != index:
+                parents[index] = parents[parents[index]]
+                index = parents[index]
+            return index
+
+        for i, left in enumerate(transactions_in_bucket):
+            for j in range(i + 1, len(transactions_in_bucket)):
+                right = transactions_in_bucket[j]
+                same_balance = (
+                    left["balance"] is not None
+                    and left["balance"] == right["balance"]
+                )
+                similar_description = _duplicate_descriptions_match(
+                    left["description"], right["description"]
+                )
+                balance_missing = left["balance"] is None or right["balance"] is None
+                if same_balance or (balance_missing and similar_description):
+                    left_root, right_root = find(i), find(j)
+                    if left_root != right_root:
+                        parents[right_root] = left_root
+        components = {}
+        for i, row in enumerate(transactions_in_bucket):
+            components.setdefault(find(i), []).append(row)
+        for component in components.values():
+            if len(component) < 2:
+                continue
+            group_key = _duplicate_group_key(component)
+            if group_key in ignored_group_keys:
+                continue
+            balances = {row["balance"] for row in component}
+            if len(balances) == 1 and None not in balances:
+                match_type = "残高一致"
+            elif balances == {None}:
+                match_type = "残高なし・摘要類似（要確認）"
+            else:
+                match_type = "摘要類似・要確認"
+            for row in component:
+                row["duplicate_count"] = len(component)
+                row["match_type"] = match_type
+            groups.append({
+                "id": len(groups),
+                "key": group_key,
+                "match_type": match_type,
+                "rows": component,
+            })
+    return groups
+
+
+def duplicates_page(msg="", err=False):
+    groups = _duplicate_candidate_groups()
+    candidate_count = sum(len(group["rows"]) for group in groups)
+    trs = ""
+    for group_number, group in enumerate(groups, 1):
+        trs += (
+            f'<tr><th colspan="9">候補グループ {group_number}：{len(group["rows"])}件 '
+            f'（{group["match_type"]}）— チェックした明細を削除 '
+            f'<button type="submit" formaction="/duplicates/ignore" name="group_key" '
+            f'value="{h(group["key"])}">重複ではない</button></th></tr>'
+        )
+        for r in group["rows"]:
+            balance_display = yen(r["balance"]) if r["balance"] is not None else "なし"
+            trs += (
+                f'<tr><td><input type="checkbox" class="duplicate-delete" name="delete" '
+                f'data-group-id="{group["id"]}" data-balance-missing="{str(r["balance"] is None).lower()}" '
+                f'value="{r["id"]}"></td>'
+                f'<td>{h(r["account"])}</td><td>{r["date"]}</td>'
+                f'<td class="n">{yen(r["amount"])}</td><td class="n">{balance_display}</td>'
+                f'<td>{h(r["description"])}</td>'
+                f'<td>{h(category_label(r["category"] or ""))}</td>'
+                f'<td>{r["match_type"]}</td><td>{r["duplicate_count"]}件</td></tr>'
+            )
+    body = f"""<div class="card"><h3>重複候補</h3>
+    <p>両方に残高がある場合は残高一致のみを候補にし、どちらかに残高がない場合は摘要類似を要確認候補にします。削除する明細を1件以上選択してください。チェックした明細だけを削除し、未チェックの明細はそのまま残します。自動チェックは残高なしを優先します。</p>
+<p>{candidate_count}件 / {len(groups)}グループ</p>
+<form id="delete-duplicate-candidates" method="post" action="/duplicates/delete-selected">
+<p><button type="button" id="duplicate-auto-check-all">候補全部自動チェック（残高なし優先・各グループ1件残す）</button>
+<button type="button" id="duplicate-clear-check-all">候補全部チェック解除</button></p>
+<table><tr><th>選択（削除）</th><th>口座</th><th>日付</th><th class="n">金額</th><th class="n">残高</th><th>摘要</th><th>カテゴリ</th><th>一致条件</th><th>一致数</th></tr>
+{trs or '<tr><td colspan="9">重複候補はありません</td></tr>'}</table>
+<p><button type="submit">チェックした明細を削除</button>
+<span id="duplicate-delete-message" role="status" aria-live="polite"></span></p>
+</form></div>
+<script>
+const duplicateDeleteChecks = document.querySelectorAll(".duplicate-delete");
+const duplicateGroupChecks = groupId =>
+  [...duplicateDeleteChecks].filter(check => check.dataset.groupId === groupId);
+document.getElementById("duplicate-auto-check-all").addEventListener("click", () => {{
+  const groups = new Set([...duplicateDeleteChecks].map(check => check.dataset.groupId));
+  groups.forEach(groupId => {{
+    const groupChecks = duplicateGroupChecks(groupId);
+    const keeper = groupChecks.find(check => check.dataset.balanceMissing === "false")
+      || groupChecks[0];
+    groupChecks.forEach(check => {{
+      check.checked = check !== keeper;
+    }});
+  }});
+}});
+document.getElementById("duplicate-clear-check-all").addEventListener("click", () => {{
+  duplicateDeleteChecks.forEach(check => {{
+    check.checked = false;
+  }});
+}});
+document.getElementById("delete-duplicate-candidates").addEventListener("submit", event => {{
+  if (event.submitter && event.submitter.name === "group_key") {{
+    return;
+  }}
+  const message = document.getElementById("duplicate-delete-message");
+  const groups = new Set([...duplicateDeleteChecks].map(check => check.dataset.groupId));
+  const selectedChecks = [...duplicateDeleteChecks].filter(check => check.checked);
+  const hasFullyCheckedGroup = [...groups].some(groupId =>
+    duplicateGroupChecks(groupId).every(check => check.checked)
+  );
+  if (selectedChecks.length === 0) {{
+    event.preventDefault();
+    message.textContent = "削除する明細を1件以上選択してください。";
+  }} else if (hasFullyCheckedGroup) {{
+    event.preventDefault();
+    message.textContent = "各候補グループで、残す明細を1件以上未チェックにしてください。";
+  }} else if (!confirm(`${{selectedChecks.length}}件を削除します。チェックしていない明細は残します。元に戻せません。よろしいですか？`)) {{
+    event.preventDefault();
+  }}
+}});
+</script>"""
+    return page("重複候補", body, msg, err)
+
+
+def transaction_edit_page(tx_id, msg="", err=False):
+    con = connect(CFG["db"])
+    row = con.execute("SELECT * FROM transactions WHERE id=?", (tx_id,)).fetchone()
+    con.close()
+    if row is None:
+        return page("取引編集", "", "取引が見つかりません", True)
+
+    orphans = [row["category"]] if row["category"] and row["category"] not in CATS else []
+    categories = list(CATS) + orphans
+    options = '<option value=""></option>' + "".join(
+        f'<option value="{h(c)}"{" selected" if c == row["category"] else ""}>{h(category_label(c))}</option>'
+        for c in categories
+    )
+    body = f"""<div class="card"><h3>取引を編集</h3>
+<form method="post" action="/transaction/edit">
+<input type="hidden" name="id" value="{row['id']}">
+<p><label>日付 <input type="date" name="date" value="{h(row['date'])}" required></label></p>
+<p><label>口座 <input name="account" value="{h(row['account'])}" required></label></p>
+<p><label>摘要 <input name="description" value="{h(row['description'])}"></label></p>
+<p><label>金額 <input type="number" name="amount" value="{row['amount']}" required> 円</label></p>
+<p><label>カテゴリ <select name="category">{options}</select></label></p>
+<p><button>保存</button> <a href="/transactions">キャンセル</a></p></form></div>"""
+    return page("取引編集", body, msg, err)
+
+
+def do_edit_transaction(fields):
+    try:
+        tx_id = int(fields.get("id", ""))
+        tx_date = date.fromisoformat(fields.get("date", ""))
+        amount = int(fields.get("amount", ""))
+    except (TypeError, ValueError):
+        return page("取引編集", "", "日付・金額・取引IDを正しく入力してください", True)
+    account = fields.get("account", "").strip()
+    if not account:
+        return transaction_edit_page(tx_id, "口座を入力してください", True)
+
+    con = connect(CFG["db"])
+    cur = con.execute(
+        "UPDATE transactions SET date=?,account=?,description=?,amount=?,category=? WHERE id=?",
+        (tx_date.isoformat(), account, fields.get("description", "").strip(),
+         amount, fields.get("category", ""), tx_id),
+    )
+    updated = cur.rowcount > 0
+    con.commit()
+    con.close()
+    if not updated:
+        return page("取引編集", "", "取引が見つかりません", True)
+    return transaction_edit_page(tx_id, "保存しました")
 
 
 def import_form(msg="", err=False):
@@ -443,27 +755,80 @@ def do_import(fields, files):
 
 
 def categories_page(msg="", err=False):
-    """カテゴリ編集画面（支出 / 収入 / 振替）。"""
+    """カテゴリとサブカテゴリを編集する。"""
     c = reload_categories()
+    roots_by_kind = {
+        "expense": c["expense"],
+        "income": c["income"],
+        "neutral": c["neutral_roots"],
+    }
+
+    def row(name, kind, parent="", has_children=False):
+        kind_names = {"expense": "支出", "income": "収入", "neutral": "振替"}
+        parents = [] if has_children else [item for item in roots_by_kind[kind] if item != name]
+        move_options = (
+            f'<option value=""{" selected" if not parent else ""}>カテゴリに昇格</option>'
+            + "".join(
+                f'<option value="{h(item)}"{" selected" if item == parent else ""}>'
+                f'{h(item)} のサブカテゴリ</option>' for item in parents
+            )
+        )
+        delete = (
+            f'<form class="inline" method="post" action="/categories">'
+            f'<input type="hidden" name="action" value="delete">'
+            f'<input type="hidden" name="name" value="{h(name)}">'
+            f'<button type="submit" onclick="return confirm(\'削除しますか？\')">削除</button>'
+            f'</form>'
+        )
+        rename = (
+            f'<form class="inline filters" method="post" action="/categories">'
+            f'<input type="hidden" name="action" value="rename">'
+            f'<input type="hidden" name="name" value="{h(name)}">'
+            f'<input name="new_name" value="{h(name)}" required maxlength="40">'
+            f'<button type="submit">名前変更</button></form>'
+        )
+        change_kind = (
+            f'<form class="inline filters" method="post" action="/categories">'
+            f'<input type="hidden" name="action" value="change_kind">'
+            f'<input type="hidden" name="name" value="{h(name)}">'
+            f'<select name="new_kind">'
+            + "".join(
+                f'<option value="{option}"{" selected" if option == kind else ""}>'
+                f'{kind_names[option]}</option>' for option in kind_names
+            )
+            + f'</select><button type="submit">分類変更</button></form>'
+        )
+        move = (
+            f'<form class="inline filters" method="post" action="/categories">'
+            f'<input type="hidden" name="action" value="move">'
+            f'<input type="hidden" name="name" value="{h(name)}">'
+            f'<select name="parent">{move_options}</select>'
+            f'<button type="submit">移動</button></form>'
+        )
+        display = f"└ {name}" if parent else name
+        if has_children:
+            display += "（サブカテゴリを移動後に移動できます）"
+            move = "—"
+        return f'<tr><td>{h(display)}</td><td>{rename} {change_kind} {move} {delete}</td></tr>'
+
     def section(title, kind, items, note=""):
         rows = ""
         for name in items:
-            rows += (
-                f'<tr><td>{h(name)}</td><td>'
-                f'<form class="inline" method="post" action="/categories" style="display:inline">'
-                f'<input type="hidden" name="action" value="delete">'
-                f'<input type="hidden" name="kind" value="{kind}">'
-                f'<input type="hidden" name="name" value="{h(name)}">'
-                f'<button type="submit" onclick="return confirm(\'削除しますか？\')">削除</button>'
-                f'</form></td></tr>'
-            )
+            children = c["subcategories"][kind].get(name, [])
+            rows += row(name, kind, has_children=bool(children))
+            rows += "".join(row(child, kind, name) for child in children)
         return (
             f'<div class="card"><h3>{h(title)}</h3>'
             f'{f"<p style=\"font-size:13px;color:#666\">{h(note)}</p>" if note else ""}'
-            f'<table><tr><th>名前</th><th></th></tr>'
+            f'<table><tr><th>カテゴリ / サブカテゴリ</th><th>操作</th></tr>'
             f'{rows or "<tr><td colspan=2>なし</td></tr>"}</table></div>'
         )
-    neutral_list = sorted(c["neutral"])
+
+    parent_options = '<option value="">親なし（新しいカテゴリ）</option>'
+    for kind, title in (("expense", "支出"), ("income", "収入"), ("neutral", "振替")):
+        parent_options += f'<optgroup label="{title}">' + "".join(
+            f'<option value="{h(name)}">{h(name)}</option>' for name in roots_by_kind[kind]
+        ) + "</optgroup>"
     add_form = """<div class="card"><h3>カテゴリを追加</h3>
 <form method="post" action="/categories" class="filters">
 <input type="hidden" name="action" value="add">
@@ -473,54 +838,182 @@ def categories_page(msg="", err=False):
 <option value="income">収入</option>
 <option value="neutral">振替（収支に含めない）</option>
 </select>
+<select name="parent">""" + parent_options + """</select>
 <button type="submit">追加</button>
 </form></div>"""
     body = add_form
     body += section("支出", "expense", c["expense"])
     body += section("収入", "income", c["income"])
-    body += section("振替（収入・支出に含めない）", "neutral", neutral_list,
+    body += section("振替（収入・支出に含めない）", "neutral", roots_by_kind["neutral"],
                     "口座間の移動など。ダッシュボードの収入・支出・差引から除外されます。")
-    body += '<p style="font-size:13px;color:#666">変更は categories.toml に保存されます。</p>'
+    body += '<p style="font-size:13px;color:#666">サブカテゴリは同じ親カテゴリの集計に含まれます。移動時は既存取引も新しい親へ分類し直します。分類変更では親のサブカテゴリも一緒に変更し、サブカテゴリ単体の変更時は親から独立させます。変更は categories.toml に保存されます。</p>'
     return page("カテゴリ", body, msg, err)
 
 
 def do_categories(fields):
-    """カテゴリの追加・削除。fields は parse_qs の結果。"""
+    """カテゴリの追加・削除・階層移動。fields は parse_qs の結果。"""
+    global LAST_CATEGORY
     def one(key):
         v = fields.get(key, [""])
         return (v[0] if isinstance(v, list) else v or "").strip()
-    action, kind, name = one("action"), one("kind"), one("name")
+    action, kind, name, parent = one("action"), one("kind"), one("name"), one("parent")
 
     c = reload_categories()
     expense, income = list(c["expense"]), list(c["income"])
-    neutral = list(c["neutral"])
+    neutral = list(c["neutral_roots"])
+    roots = {"expense": expense, "income": income, "neutral": neutral}
+    subcategories = {
+        group: {root: list(children) for root, children in parents.items()}
+        for group, parents in c["subcategories"].items()
+    }
 
     if action == "add":
         if not name:
             return categories_page("名前を入力してください", True)
-        if kind not in ("expense", "income", "neutral"):
+        if name in c["all"]:
+            return categories_page("同じ名前のカテゴリがすでにあります", True)
+        if parent:
+            kind = c["kind_of"].get(parent, "")
+            if kind not in roots or parent not in roots[kind]:
+                return categories_page("親カテゴリを選び直してください", True)
+        elif kind not in roots:
             return categories_page("種別が不正です", True)
-        # 他グループにあれば移す
-        for lst in (expense, income, neutral):
-            if name in lst:
-                lst.remove(name)
-        if kind == "expense":
-            expense.append(name)
-        elif kind == "income":
-            income.append(name)
+        if parent:
+            subcategories[kind].setdefault(parent, []).append(name)
         else:
-            neutral.append(name)
-        save_categories(CFG["categories"], expense, income, neutral)
+            roots[kind].append(name)
+        save_categories(CFG["categories"], expense, income, neutral, subcategories)
         reload_categories()
-        return categories_page(f"追加しました: {name}")
+        return categories_page(
+            f"{'サブカテゴリ' if parent else 'カテゴリ'}を追加しました: {name}"
+        )
+    if action == "rename":
+        new_name = one("new_name")
+        kind = c["kind_of"].get(name, "")
+        if kind not in roots:
+            return categories_page("カテゴリが見つかりませんでした", True)
+        if not new_name:
+            return categories_page("変更後の名前を入力してください", True)
+        if new_name == name:
+            return categories_page("名前に変更はありません", True)
+        if new_name in c["all"]:
+            return categories_page("同じ名前のカテゴリがすでにあります", True)
+
+        old_parent = c["parent_of"].get(name, "")
+        if old_parent:
+            siblings = subcategories[kind][old_parent]
+            siblings[siblings.index(name)] = new_name
+        else:
+            root_names = roots[kind]
+            root_names[root_names.index(name)] = new_name
+            if name in subcategories[kind]:
+                subcategories[kind] = {
+                    new_name if root == name else root: children
+                    for root, children in subcategories[kind].items()
+                }
+
+        con = connect(CFG["db"])
+        cur = con.execute(
+            "UPDATE transactions SET category=? WHERE category=?",
+            (new_name, name),
+        )
+        transaction_count = cur.rowcount
+        con.commit()
+        con.close()
+
+        rules = load_rules(CFG["rules"])
+        updated_rules = [replace(rule, category=new_name) if rule.category == name else rule
+                         for rule in rules]
+        rule_count = sum(rule.category == name for rule in rules)
+        if rule_count:
+            save_rules(CFG["rules"], updated_rules)
+        save_categories(CFG["categories"], expense, income, neutral, subcategories)
+        reload_categories()
+        if LAST_CATEGORY == name:
+            LAST_CATEGORY = new_name
+        return categories_page(
+            f"名前を変更しました: {name} → {new_name} "
+            f"(取引{transaction_count}件・ルール{rule_count}件を更新)"
+        )
+    if action == "change_kind":
+        old_kind = c["kind_of"].get(name, "")
+        new_kind = one("new_kind")
+        if old_kind not in roots or new_kind not in roots:
+            return categories_page("分類またはカテゴリが不正です", True)
+        if new_kind == old_kind:
+            return categories_page("分類に変更はありません", True)
+
+        old_parent = c["parent_of"].get(name, "")
+        if old_parent:
+            subcategories[old_kind][old_parent].remove(name)
+            if not subcategories[old_kind][old_parent]:
+                del subcategories[old_kind][old_parent]
+        else:
+            roots[old_kind].remove(name)
+            children = subcategories[old_kind].pop(name, None)
+            if children:
+                subcategories[new_kind][name] = children
+        roots[new_kind].append(name)
+        save_categories(CFG["categories"], expense, income, neutral, subcategories)
+        reload_categories()
+        kind_names = {"expense": "支出", "income": "収入", "neutral": "振替"}
+        note = "（サブカテゴリから独立）" if old_parent else ""
+        return categories_page(
+            f"{name} を {kind_names[new_kind]}に変更しました{note}"
+        )
+    if action == "move":
+        kind = c["kind_of"].get(name, "")
+        if kind not in roots:
+            return categories_page("カテゴリが見つかりませんでした", True)
+        old_parent = c["parent_of"].get(name, "")
+        if parent:
+            if parent not in roots[kind] or parent == name:
+                return categories_page("移動先の親カテゴリが不正です", True)
+            if not old_parent and subcategories[kind].get(name):
+                return categories_page("先にサブカテゴリを移動してください", True)
+            if parent == old_parent:
+                return categories_page("すでにそのカテゴリに属しています", True)
+
+        if old_parent:
+            subcategories[kind][old_parent].remove(name)
+            if not subcategories[kind][old_parent]:
+                del subcategories[kind][old_parent]
+        else:
+            roots[kind].remove(name)
+
+        if parent:
+            subcategories[kind].setdefault(parent, []).append(name)
+            con = connect(CFG["db"])
+            con.execute(
+                "UPDATE transactions SET category=? WHERE category=?",
+                (parent, name),
+            )
+            con.commit()
+            con.close()
+        else:
+            roots[kind].append(name)
+
+        save_categories(CFG["categories"], expense, income, neutral, subcategories)
+        reload_categories()
+        return categories_page(
+            f"{name} を {parent + ' のサブカテゴリ' if parent else 'カテゴリ'}に移動しました"
+        )
     if action == "delete":
         if not name:
             return categories_page("削除対象がありません", True)
-        target = {"expense": expense, "income": income, "neutral": neutral}.get(kind)
-        if target is None or name not in target:
+        kind = c["kind_of"].get(name, "")
+        if kind not in roots:
             return categories_page("見つかりませんでした", True)
-        target.remove(name)
-        save_categories(CFG["categories"], expense, income, neutral)
+        parent = c["parent_of"].get(name, "")
+        if not parent and subcategories[kind].get(name):
+            return categories_page("先にサブカテゴリを削除または移動してください", True)
+        if parent:
+            subcategories[kind][parent].remove(name)
+            if not subcategories[kind][parent]:
+                del subcategories[kind][parent]
+        else:
+            roots[kind].remove(name)
+        save_categories(CFG["categories"], expense, income, neutral, subcategories)
         reload_categories()
         return categories_page(f"削除しました: {name}")
     return categories_page("不明な操作です", True)
@@ -534,7 +1027,7 @@ def _search_filters(q):
             v = v[0] if v else ""
         return (v or "").strip()
     date_from, date_to = g("date_from"), g("date_to")
-    account, desc = g("account"), g("q")
+    account, desc, direction = g("account"), g("q"), g("direction")
     day_from, day_to = g("day_from"), g("day_to")
     sql, args = "SELECT * FROM transactions WHERE 1=1", []
     if date_from:
@@ -545,6 +1038,10 @@ def _search_filters(q):
         sql += " AND account=?"; args.append(account)
     if desc:
         sql += " AND description LIKE ?"; args.append(f"%{desc}%")
+    if direction == "income":
+        sql += " AND amount>0"
+    elif direction == "expense":
+        sql += " AND amount<0"
     d0 = d1 = None
     try:
         if day_from:
@@ -567,6 +1064,7 @@ def _search_filters(q):
         "date_from": date_from, "date_to": date_to,
         "account": account, "q": desc,
         "day_from": day_from, "day_to": day_to,
+        "direction": direction,
     }
 
 
@@ -577,6 +1075,22 @@ def search_page(q, msg="", err=False):
         if isinstance(v, list):
             v = v[0] if v else ""
         return (v or "").strip()
+
+    edit_index = _gq("edit")
+    edit_rule_category = ""
+    edit_rule_direction = ""
+    if edit_index:
+        try:
+            idx = int(edit_index)
+        except ValueError:
+            idx = -1
+        edit_rules = load_rules(CFG["rules"])
+        if 0 <= idx < len(edit_rules):
+            edit_rule_category = edit_rules[idx].category
+            edit_rule_direction = edit_rules[idx].direction
+    if "direction" not in q and edit_rule_direction:
+        q = dict(q)
+        q["direction"] = edit_rule_direction
 
     con = connect(CFG["db"])
     sql, args, filt = _search_filters(q)
@@ -590,13 +1104,23 @@ def search_page(q, msg="", err=False):
     catall = list(CATS) + sorted(orphans)
     con.close()
 
-    # クエリ明示 > 直近選択。検索フィルタには使わない（適用フォーム用）
-    selected_cat = _gq("category") or LAST_CATEGORY
-
+    # 保持中のカテゴリ（通常は編集元）> 編集元カテゴリ > 直近選択
+    selected_cat = _gq("category") or edit_rule_category or LAST_CATEGORY
+    selected_direction = filt["direction"]
+    edit_query = f'<input type="hidden" name="edit" value="{h(edit_index)}">' if edit_index else ""
+    edit_category_query = (
+        f'<input type="hidden" name="category" value="{h(selected_cat)}">'
+        if edit_index and selected_cat else ""
+    )
     acct_opts = '<option value="">口座: すべて</option>' + "".join(
         f'<option value="{h(a)}"{" selected" if a == filt["account"] else ""}>{h(a)}</option>' for a in accts
     )
-    # 検索条件の hidden（カテゴリは検索条件ではないので入れない＝select と二重送信を防ぐ）
+    direction_options = (
+        f'<option value=""{" selected" if not selected_direction else ""}>収支区分: すべて</option>'
+        f'<option value="income"{" selected" if selected_direction == "income" else ""}>収入</option>'
+        f'<option value="expense"{" selected" if selected_direction == "expense" else ""}>支出</option>'
+    )
+    # 検索条件の hidden（カテゴリは検索条件ではないので入れない）
     hidden = "".join(f'<input type="hidden" name="{k}" value="{h(v)}">' for k, v in filt.items() if v)
     form = f"""<div class="card"><h3>検索</h3>
 <form class="filters" method="get" action="/search">
@@ -604,6 +1128,8 @@ def search_page(q, msg="", err=False):
 <label>終了日 <input type="date" name="date_to" value="{h(filt["date_to"])}"></label>
 <select name="account">{acct_opts}</select>
 <input name="q" placeholder="摘要（部分一致）" value="{h(filt["q"])}" size="20">
+<label>収支区分 <select name="direction">{direction_options}</select></label>
+{edit_query}{edit_category_query}
 <label>毎月の日
 <input type="number" name="day_from" min="1" max="31" value="{h(filt["day_from"])}" style="width:3.5em" title="開始（空=条件なし）">
 〜
@@ -612,7 +1138,7 @@ def search_page(q, msg="", err=False):
 <button type="submit">検索</button>
 <a href="/search">クリア</a>
 </form>
-<p style="font-size:13px;color:#666">明細の「検索」からは口座・摘要のみ入ります（毎月の日は空）。カテゴリは検索条件には使用せず、下の適用・ルールで選択します。</p>
+<p style="font-size:13px;color:#666">明細の「検索」からは口座・摘要と金額に応じた収支区分が入ります。収支区分は検索結果を絞り込み、ルール登録にも使います。カテゴリは検索条件には使用せず、下の適用・ルールで選択します。</p>
 </div>"""
 
     if not has_filter:
@@ -624,15 +1150,15 @@ def search_page(q, msg="", err=False):
         trs += (
             f'<tr><td>{r["date"]}</td><td>{h(r["account"])}</td><td>{h(r["description"])}</td>'
             f'<td class="n {cls(r["amount"])}">{yen(r["amount"])}</td>'
-            f'<td>{h(r["category"] or "")}</td></tr>'
+            f'<td>{h(category_label(r["category"] or ""))}</td></tr>'
         )
     total = sum(r["amount"] for r in rows) if rows else 0
 
-    edit_index = _gq("edit")
     edit_hidden = f'<input type="hidden" name="edit_index" value="{h(edit_index)}">' if edit_index else ""
     rule_btn = "ルールを更新" if edit_index else "ルール登録のみ"
     cat_opts_one = "".join(
-        f'<option value="{h(c)}"{" selected" if c == selected_cat else ""}>{h(c)}</option>' for c in catall
+        f'<option value="{h(c)}"{" selected" if c == selected_cat else ""}>'
+        f'{h(category_label(c))}</option>' for c in catall
     )
     # 検索条件の要約（ルールに使われる内容）
     summary_parts = []
@@ -640,6 +1166,8 @@ def search_page(q, msg="", err=False):
         summary_parts.append(f"摘要に「{h(filt['q'])}」")
     if filt["account"]:
         summary_parts.append(f"口座「{h(filt['account'])}」")
+    if filt["direction"]:
+        summary_parts.append("収入のみ" if filt["direction"] == "income" else "支出のみ")
     if filt["day_from"] or filt["day_to"]:
         a, b = filt["day_from"] or filt["day_to"], filt["day_to"] or filt["day_from"]
         summary_parts.append(f"毎月{h(a)}" + (f"〜{h(b)}日" if a != b else "日"))
@@ -688,6 +1216,9 @@ def _search_page_q(fields, cat="", edit_index=""):
     }
     if cat:
         q["category"] = cat
+    direction = _one_field(fields, "direction")
+    if direction:
+        q["direction"] = direction
     if edit_index:
         q["edit"] = edit_index
     return q
@@ -701,6 +1232,7 @@ def _save_rule_from_search(fields):
     keyword = _one_field(fields, "q")
     cat = _one_field(fields, "category")
     rule_account = _one_field(fields, "account")
+    direction = _one_field(fields, "direction")
     rdf, rdt = _one_field(fields, "day_from"), _one_field(fields, "day_to")
     edit_index = _one_field(fields, "edit_index")
     if not cat:
@@ -711,6 +1243,8 @@ def _save_rule_from_search(fields):
             "ルールには検索の「摘要」が必要です。上の検索欄にキーワードを入れて再検索してください",
             True,
         )
+    if direction not in ("", "income", "expense"):
+        return False, None, None, search_page(fields, "収支区分が不正です", True)
     day_from = day_to = None
     try:
         if rdf:
@@ -719,6 +1253,8 @@ def _save_rule_from_search(fields):
             day_to = int(rdt)
     except ValueError:
         return False, None, None, search_page(fields, "毎月の日が不正です", True)
+    if any(day is not None and not 1 <= day <= 31 for day in (day_from, day_to)):
+        return False, None, None, search_page(fields, "毎月の日は1〜31で指定してください", True)
     if day_from is not None and day_to is None:
         day_to = day_from
     if day_to is not None and day_from is None:
@@ -734,6 +1270,7 @@ def _save_rule_from_search(fields):
         day_to=day_to,
         keyword_raw=keyword,
         account_raw=rule_account,
+        direction=direction,
     )
     try:
         if edit_index != "":
@@ -746,13 +1283,15 @@ def _save_rule_from_search(fields):
             verb = "更新"
         else:
             add_rule(CFG["rules"], keyword, cat, account=rule_account,
-                     day_from=day_from, day_to=day_to)
+                     day_from=day_from, day_to=day_to, direction=direction)
             verb = "登録"
     except Exception as e:
         return False, None, None, search_page(fields, f"ルール保存に失敗: {e}", True)
     parts = [f"「{keyword}」→「{cat}」"]
     if rule_account:
         parts.append(f"口座={rule_account}")
+    if direction:
+        parts.append("収入のみ" if direction == "income" else "支出のみ")
     if day_from is not None or day_to is not None:
         a = day_from if day_from is not None else day_to
         b = day_to if day_to is not None else day_from
@@ -808,23 +1347,143 @@ def do_search_rule(fields):
 def set_category(f):
     con = connect(CFG["db"])
     cat = f.get("category", "")
-    con.execute("UPDATE transactions SET category=? WHERE id=?", (cat, f["id"]))
+    cur = con.execute("UPDATE transactions SET category=? WHERE id=?", (cat, int(f["id"])))
+    updated = cur.rowcount > 0
     con.commit()
     con.close()
-    remember_category(cat)
+    if updated:
+        remember_category(cat)
+    return updated
 
 
-def rules_page(msg="", err=False):
+def delete_transactions(tx_ids):
+    tx_ids = sorted(set(tx_ids))
+    if not tx_ids:
+        return 0
+    con = connect(CFG["db"])
+    try:
+        placeholders = ",".join("?" for _ in tx_ids)
+        rows = con.execute(
+            "SELECT id,uid,account,date,amount,balance FROM transactions "
+            f"WHERE id IN ({placeholders})",
+            tx_ids,
+        ).fetchall()
+        if len(rows) != len(tx_ids):
+            return 0
+        for row in rows:
+            con.execute(
+                "INSERT OR IGNORE INTO deleted_transactions(uid) VALUES(?)",
+                (row["uid"],),
+            )
+            if row["balance"] is not None:
+                con.execute(
+                    "INSERT OR IGNORE INTO deleted_transaction_keys"
+                    "(account,date,amount,balance) VALUES(?,?,?,?)",
+                    (row["account"], row["date"], row["amount"], row["balance"]),
+                )
+        cur = con.execute(
+            f"DELETE FROM transactions WHERE id IN ({placeholders})", tx_ids
+        )
+        con.commit()
+        return cur.rowcount
+    finally:
+        con.close()
+
+
+def delete_transaction(tx_id):
+    return delete_transactions([tx_id]) == 1
+
+
+def do_delete_duplicate_candidates(fields):
+    delete_values = fields.get("delete", [])
+    if not isinstance(delete_values, list):
+        delete_values = [delete_values]
+    try:
+        delete_ids = {int(value) for value in delete_values}
+    except (TypeError, ValueError):
+        return duplicates_page("削除する明細の選択が不正です", True)
+    groups = _duplicate_candidate_groups()
+    if not groups:
+        return duplicates_page("重複候補はありません", True)
+    candidate_ids = {
+        row["id"] for group in groups for row in group["rows"]
+    }
+    if not delete_ids.issubset(candidate_ids):
+        return duplicates_page("選択内容が候補一覧と異なるため削除しませんでした", True)
+    if not delete_ids:
+        return duplicates_page("削除する明細を1件以上選択してください", True)
+    if any(
+        all(row["id"] in delete_ids for row in group["rows"])
+        for group in groups
+    ):
+        return duplicates_page("各候補グループで残す明細を1件以上未チェックにしてください", True)
+    keep_ids = candidate_ids - delete_ids
+    deleted = delete_transactions(delete_ids)
+    if deleted != len(delete_ids):
+        return duplicates_page("候補が更新されていたため削除できませんでした", True)
+    return duplicates_page(f"{deleted}件を削除し、{len(keep_ids)}件を残しました")
+
+
+def do_ignore_duplicate_group(fields):
+    group_key = fields.get("group_key", "")
+    if isinstance(group_key, list):
+        group_key = group_key[0] if group_key else ""
+    groups = _duplicate_candidate_groups()
+    group = next((g for g in groups if g["key"] == group_key), None)
+    if group is None:
+        return duplicates_page("候補が更新されていたため非表示にできませんでした", True)
+    con = connect(CFG["db"])
+    try:
+        con.execute(
+            "INSERT OR IGNORE INTO ignored_duplicate_groups(group_key) VALUES(?)",
+            (group["key"],),
+        )
+        con.commit()
+    finally:
+        con.close()
+    return duplicates_page("重複ではないグループを非表示にしました")
+
+
+def _filtered_rules(rules, q):
+    keyword_search = _one_field(q, "keyword")
+    account_search = _one_field(q, "account")
+    category_search = _one_field(q, "category")
+    direction_filter = _one_field(q, "direction_filter")
+    return [
+        (i, r) for i, r in enumerate(rules)
+        if keyword_search.casefold() in r.keyword_raw.casefold()
+        and account_search.casefold() in r.account_raw.casefold()
+        and (not category_search or r.category == category_search)
+        and (not direction_filter
+             or r.direction == ("" if direction_filter == "any" else direction_filter))
+    ]
+
+
+def rules_page(msg="", err=False, q=None):
     """ルール一覧・削除・並び替え。編集は検索ページへ。照合は先勝ち。"""
     rules = load_rules(CFG["rules"])
+    q = q or {}
+    keyword_search = _one_field(q, "keyword")
+    account_search = _one_field(q, "account")
+    category_search = _one_field(q, "category")
+    direction_filter = _one_field(q, "direction_filter")
+    direction_names = {"": "指定なし", "income": "収入", "expense": "支出"}
+    filtered_rules = _filtered_rules(rules, q)
+    query_fields = (
+        f'<input type="hidden" name="keyword" value="{h(keyword_search)}">'
+        f'<input type="hidden" name="account" value="{h(account_search)}">'
+        f'<input type="hidden" name="category" value="{h(category_search)}">'
+        f'<input type="hidden" name="direction_filter" value="{h(direction_filter)}">'
+    )
     rows = ""
-    for i, r in enumerate(rules):
+    for i, r in filtered_rules:
         day = ""
         if r.day_from is not None and r.day_to is not None:
             day = f"{r.day_from}" if r.day_from == r.day_to else f"{r.day_from}〜{r.day_to}"
         acc = r.account_raw or "（指定なし）"
         # 編集 → 検索ページに条件を載せる
         params = {"q": r.keyword_raw, "edit": str(i), "category": r.category}
+        params["direction"] = r.direction
         if r.account_raw:
             params["account"] = r.account_raw
         if r.day_from is not None:
@@ -833,33 +1492,106 @@ def rules_page(msg="", err=False):
             params["day_to"] = str(r.day_to)
         edit_url = "/search?" + urlencode(params)
         rows += (
-            f"<tr><td class=\"n\">{i+1}</td>"
+            f'<tr><td><input type="checkbox" class="rule-select" value="{i}"></td>'
+            f"<td class=\"n\">{i+1}</td>"
             f"<td>{h(r.keyword_raw)}</td>"
             f"<td>{h(acc)}</td>"
+            f"<td>{direction_names[r.direction]}</td>"
             f"<td class=\"n\">{h(day) or '—'}</td>"
             f"<td>{h(r.category)}</td>"
             f"<td>"
             f'<a href="{edit_url}">編集</a> '
             f'<form class="inline" method="post" action="/rules" style="display:inline">'
+            f'{query_fields}'
             f'<input type="hidden" name="index" value="{i}">'
             f'<button type="submit" name="action" value="up" title="上へ">↑</button>'
             f'<button type="submit" name="action" value="down" title="下へ">↓</button>'
             f'<button type="submit" name="action" value="delete" onclick="return confirm(\'削除しますか？\')">削除</button>'
             f"</form></td></tr>"
         )
+    categories = sorted(set(CATS) | {r.category for r in rules})
+    category_options = '<option value="">カテゴリ: すべて</option>' + "".join(
+        f'<option value="{h(category)}"{" selected" if category == category_search else ""}>'
+        f'{h(category_label(category))}</option>' for category in categories
+    )
+    bulk_category_options = '<option value="">変更しない</option>' + "".join(
+        f'<option value="{h(category)}">{h(category_label(category))}</option>'
+        for category in categories
+    )
+    direction_filter_options = (
+        f'<option value=""{" selected" if not direction_filter else ""}>収支区分: すべて</option>'
+        f'<option value="any"{" selected" if direction_filter == "any" else ""}>区分指定なし</option>'
+        f'<option value="income"{" selected" if direction_filter == "income" else ""}>収入</option>'
+        f'<option value="expense"{" selected" if direction_filter == "expense" else ""}>支出</option>'
+    )
+    bulk_direction_options = (
+        '<option value="__keep__">変更しない</option>'
+        '<option value="">指定なし（収入・支出どちらも対象）</option>'
+        '<option value="income">収入取引のみ</option>'
+        '<option value="expense">支出取引のみ</option>'
+    )
+    filters = f"""<form method="get" action="/rules" class="filters">
+<input name="keyword" placeholder="キーワードを検索" value="{h(keyword_search)}">
+<input name="account" placeholder="口座を検索" value="{h(account_search)}">
+<select name="category">{category_options}</select>
+<select name="direction_filter">{direction_filter_options}</select>
+<button>検索</button> <a href="/rules">クリア</a></form>"""
+    bulk_form = f"""<form id="bulk-rules" method="post" action="/rules" class="filters">
+<input type="hidden" name="action" value="bulk_update">{query_fields}
+<label>口座を変更 <input name="bulk_account" placeholder="空欄なら変更しない"></label>
+<label><input type="checkbox" name="clear_account" value="1">口座条件をなしにする</label>
+<label>カテゴリ <select name="bulk_category">{bulk_category_options}</select></label>
+<label>収支区分 <select name="bulk_direction">{bulk_direction_options}</select></label>
+<button type="submit" onclick="return confirm('選択したルールを一括変更しますか？')">選択したルールを変更</button>
+</form>"""
+    reapply_form = f"""<form id="reapply-rules" method="post" action="/rules" class="filters">
+<input type="hidden" name="action" value="reapply">{query_fields}
+<label><input type="checkbox" name="overwrite" value="1">既存の分類も上書きする</label>
+<button type="submit" onclick="return confirm('チェックしたルールを既存取引に再適用しますか？')">チェックしたルールを再適用</button>
+</form>"""
     body = f"""<div class="card">
 <h3>分類ルール</h3>
 <p style="font-size:13px;color:#666">
 <strong>先勝ち</strong>です。上から順に見て、<em>最初に一致したルール</em>が適用されます（あと勝ちではありません）。
 並び替えで優先度を変えられます。新規追加は検索ページから。
 </p>
+{filters}
+<p>{len(filtered_rules)}件 / 全{len(rules)}件</p>
+<p>チェックしたルールだけが一括変更・再適用の対象です。</p>
+<p><button type="button" id="select-all-rules">表示中をすべて選択</button>
+<button type="button" id="clear-rule-selection">選択解除</button></p>
+{bulk_form}
+{reapply_form}
 <table>
-<tr><th>#</th><th>キーワード</th><th>口座</th><th>毎月の日</th><th>カテゴリ</th><th>操作</th></tr>
-{rows or "<tr><td colspan=6>ルールがありません</td></tr>"}
+<tr><th>選択</th><th>#</th><th>キーワード</th><th>口座</th><th>収支区分</th><th>毎月の日</th><th>カテゴリ</th><th>操作</th></tr>
+{rows or "<tr><td colspan=8>該当するルールがありません</td></tr>"}
 </table>
 <p style="font-size:13px;color:#666">保存先: <code>{h(CFG["rules"])}</code> ／ <a href="/search">検索でルール追加</a></p>
 </div>"""
-    return page("ルール", body, msg, err)
+    selection_script = """<script>
+const ruleChecks = document.querySelectorAll(".rule-select");
+document.getElementById("select-all-rules").addEventListener("click", () => {
+  ruleChecks.forEach(check => check.checked = true);
+});
+document.getElementById("clear-rule-selection").addEventListener("click", () => {
+  ruleChecks.forEach(check => check.checked = false);
+});
+for (const formId of ["bulk-rules", "reapply-rules"]) {
+  document.getElementById(formId).addEventListener("submit", event => {
+    const form = event.currentTarget;
+    form.querySelectorAll('input[name="selected"]').forEach(input => input.remove());
+    ruleChecks.forEach(check => {
+      if (!check.checked) return;
+      const input = document.createElement("input");
+      input.type = "hidden";
+      input.name = "selected";
+      input.value = check.value;
+      form.appendChild(input);
+    });
+  });
+}
+</script>"""
+    return page("ルール", body + selection_script, msg, err)
 
 
 def do_rules(fields):
@@ -867,29 +1599,130 @@ def do_rules(fields):
         v = fields.get(k, [""])
         return (v[0] if isinstance(v, list) else v or "").strip()
     action, index_s = one("action"), one("index")
+    if action == "reapply":
+        rules = load_rules(CFG["rules"])
+        filtered_rules = _filtered_rules(rules, fields)
+        selected_values = fields.get("selected", [])
+        if not isinstance(selected_values, list):
+            selected_values = [selected_values]
+        try:
+            selected = {int(value) for value in selected_values}
+        except (TypeError, ValueError):
+            return rules_page("選択したルールが不正です", True, q=fields)
+        visible_indices = {index for index, _ in filtered_rules}
+        if not selected or not selected.issubset(visible_indices):
+            return rules_page("表示中のルールを選択してください", True, q=fields)
+        applicable_rules = [
+            rule for index, rule in filtered_rules if index in selected
+        ]
+
+        overwrite = one("overwrite") == "1"
+        con = connect(CFG["db"])
+        rows = con.execute(
+            "SELECT id,date,description,account,amount,category FROM transactions"
+        ).fetchall()
+        updated = 0
+        for row in rows:
+            if not overwrite and row["category"] not in (None, "", "未分類", "収入(未分類)"):
+                continue
+            tx = Tx(
+                date.fromisoformat(row["date"]),
+                row["description"],
+                row["amount"],
+            )
+            rule = matching_rule(tx, row["account"], applicable_rules)
+            if rule is None:
+                continue
+            cur = con.execute(
+                "UPDATE transactions SET category=? WHERE id=?",
+                (rule.category, row["id"]),
+            )
+            updated += cur.rowcount
+        con.commit()
+        con.close()
+        return rules_page(
+            f"{len(applicable_rules)}件の選択ルールを再適用し、取引{updated}件を更新しました",
+            q=fields,
+        )
+
+    if action == "bulk_update":
+        rules = load_rules(CFG["rules"])
+        selected_values = fields.get("selected", [])
+        if not isinstance(selected_values, list):
+            selected_values = [selected_values]
+        try:
+            selected = sorted({int(value) for value in selected_values})
+        except (TypeError, ValueError):
+            return rules_page("選択したルールが不正です", True, q=fields)
+        if not selected or any(i < 0 or i >= len(rules) for i in selected):
+            return rules_page("変更するルールを選択してください", True, q=fields)
+
+        new_account = one("bulk_account")
+        clear_account = one("clear_account") == "1"
+        new_category = one("bulk_category")
+        new_direction = one("bulk_direction") if "bulk_direction" in fields else "__keep__"
+        if clear_account and new_account:
+            return rules_page("口座を変更するか、口座条件を解除するか一方を選んでください", True, q=fields)
+        if new_direction not in ("__keep__", "", "income", "expense"):
+            return rules_page("収支区分が不正です", True, q=fields)
+        if not new_account and not clear_account and not new_category and new_direction == "__keep__":
+            return rules_page("変更する項目を指定してください", True, q=fields)
+
+        for i in selected:
+            rule = rules[i]
+            if new_account or clear_account:
+                account_raw = "" if clear_account else new_account
+                account = unicodedata.normalize("NFKC", account_raw).upper() if account_raw else ""
+                rule = Rule(
+                    keyword=rule.keyword,
+                    category=rule.category,
+                    account=account,
+                    day_from=rule.day_from,
+                    day_to=rule.day_to,
+                    keyword_raw=rule.keyword_raw,
+                    account_raw=account_raw,
+                    direction=rule.direction,
+                )
+            if new_category:
+                rule = Rule(
+                    keyword=rule.keyword,
+                    category=new_category,
+                    account=rule.account,
+                    day_from=rule.day_from,
+                    day_to=rule.day_to,
+                    keyword_raw=rule.keyword_raw,
+                    account_raw=rule.account_raw,
+                    direction=rule.direction,
+                )
+            if new_direction != "__keep__":
+                rule = replace(rule, direction=new_direction)
+            rules[i] = rule
+        save_rules(CFG["rules"], rules)
+        return rules_page(f"{len(selected)}件のルールを変更しました", q=fields)
+
     try:
         i = int(index_s)
     except ValueError:
-        return rules_page("対象が不正です", True)
+        return rules_page("対象が不正です", True, q=fields)
     rules = load_rules(CFG["rules"])
     if i < 0 or i >= len(rules):
-        return rules_page("ルールが見つかりません", True)
+        return rules_page("ルールが見つかりません", True, q=fields)
     if action == "delete":
         name = rules[i].keyword_raw
         del rules[i]
         save_rules(CFG["rules"], rules)
-        return rules_page(f"削除しました: {name}")
+        return rules_page(f"削除しました: {name}", q=fields)
     if action == "up" and i > 0:
         rules[i - 1], rules[i] = rules[i], rules[i - 1]
         save_rules(CFG["rules"], rules)
-        return rules_page("上に移動しました")
+        return rules_page("上に移動しました", q=fields)
     if action == "down" and i < len(rules) - 1:
         rules[i + 1], rules[i] = rules[i], rules[i + 1]
         save_rules(CFG["rules"], rules)
-        return rules_page("下に移動しました")
+        return rules_page("下に移動しました", q=fields)
     if action in ("up", "down"):
-        return rules_page("端のため移動できません")
-    return rules_page("不明な操作です", True)
+        return rules_page("端のため移動できません", q=fields)
+    return rules_page("不明な操作です", True, q=fields)
 
 
 
@@ -899,6 +1732,14 @@ class H(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "text/html; charset=utf-8"); self.send_header("Content-Length", str(len(b)))
         self.end_headers(); self.wfile.write(b)
 
+    def _send_json(self, data, code=200):
+        b = json.dumps(data, ensure_ascii=False).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(b)))
+        self.end_headers()
+        self.wfile.write(b)
+
     def _redirect(self, to):
         self.send_response(303); self.send_header("Location", to); self.end_headers()
 
@@ -907,11 +1748,14 @@ class H(BaseHTTPRequestHandler):
         try:
             if u.path == "/": self._send(dashboard(q))
             elif u.path == "/transactions": self._send(transactions(q))
+            elif u.path == "/duplicates": self._send(duplicates_page())
+            elif u.path == "/transaction/edit":
+                self._send(transaction_edit_page(q.get("id", [""])[0]))
             elif u.path == "/search": self._send(search_page(q))
             elif u.path == "/categories": self._send(categories_page())
             elif u.path == "/rules":
                 ok = q.get("ok", [""])[0]
-                self._send(rules_page(ok) if ok else rules_page())
+                self._send(rules_page(ok, q=q))
             elif u.path == "/import": self._send(import_form())
             else: self._send(page("404", "<p>ページがありません</p>"), 404)
         except Exception as e:
@@ -924,7 +1768,33 @@ class H(BaseHTTPRequestHandler):
                 fields, files = parse_multipart(self.headers, body); self._send(do_import(fields, files))
             elif self.path == "/category":
                 f = {k: v[0] for k, v in parse_qs(body.decode()).items()}
-                set_category(f); self._redirect("/transactions?" + f.get("back", ""))
+                updated = set_category(f)
+                if "application/json" in self.headers.get("Accept", ""):
+                    if updated:
+                        self._send_json({"ok": True})
+                    else:
+                        self._send_json({"error": "取引が見つかりません"}, 404)
+                elif updated:
+                    self._redirect("/transactions?" + f.get("back", ""))
+                else:
+                    self._send(page("明細", "", "取引が見つかりません", True), 404)
+            elif self.path == "/transaction/edit":
+                f = {k: v[0] for k, v in parse_qs(body.decode()).items()}
+                self._send(do_edit_transaction(f))
+            elif self.path == "/duplicates/ignore":
+                self._send(do_ignore_duplicate_group(parse_qs(body.decode())))
+            elif self.path == "/duplicates/delete-selected":
+                self._send(do_delete_duplicate_candidates(parse_qs(body.decode())))
+            elif self.path in ("/transaction/delete", "/duplicates/delete"):
+                f = {k: v[0] for k, v in parse_qs(body.decode()).items()}
+                if delete_transaction(int(f["id"])):
+                    if self.path == "/duplicates/delete":
+                        self._redirect("/duplicates")
+                    else:
+                        self._redirect("/transactions?" + f.get("back", ""))
+                else:
+                    title = "重複候補" if self.path == "/duplicates/delete" else "明細"
+                    self._send(page(title, "", "取引が見つかりません", True), 404)
             elif self.path == "/categories":
                 f = parse_qs(body.decode())
                 self._send(do_categories(f))
