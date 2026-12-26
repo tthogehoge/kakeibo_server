@@ -1466,6 +1466,7 @@ def _search_filters(q):
     account, desc, direction = g("account"), g("q"), g("direction")
     day_from, day_to = g("day_from"), g("day_to")
     filter_category = g("filter_category")
+    amount_min_s, amount_max_s = g("amount_min"), g("amount_max")
     sql, args = "SELECT * FROM transactions WHERE 1=1", []
     if date_from:
         sql += " AND date>=?"; args.append(date_from)
@@ -1510,12 +1511,37 @@ def _search_filters(q):
         sql += " AND CAST(substr(date,9,2) AS INTEGER) BETWEEN ? AND ?"
         args.extend([d0, d1])
         day_from, day_to = str(d0), str(d1)
+    amount_min = amount_max = None
+    try:
+        if amount_min_s:
+            amount_min = int(amount_min_s.replace(",", ""))
+            if amount_min < 0:
+                amount_min = None
+                amount_min_s = ""
+        if amount_max_s:
+            amount_max = int(amount_max_s.replace(",", ""))
+            if amount_max < 0:
+                amount_max = None
+                amount_max_s = ""
+    except ValueError:
+        amount_min = amount_max = None
+        amount_min_s = amount_max_s = ""
+    if amount_min is not None and amount_max is not None and amount_min > amount_max:
+        amount_min, amount_max = amount_max, amount_min
+        amount_min_s, amount_max_s = str(amount_min), str(amount_max)
+    if amount_min is not None:
+        sql += " AND ABS(amount)>=?"; args.append(amount_min)
+        amount_min_s = str(amount_min)
+    if amount_max is not None:
+        sql += " AND ABS(amount)<=?"; args.append(amount_max)
+        amount_max_s = str(amount_max)
     return sql, args, {
         "date_from": date_from, "date_to": date_to,
         "account": account, "q": desc,
         "day_from": day_from, "day_to": day_to,
         "direction": direction,
         "filter_category": filter_category,
+        "amount_min": amount_min_s, "amount_max": amount_max_s,
     }
 
 
@@ -1595,10 +1621,15 @@ def search_page(q, msg="", err=False):
 〜
 <input type="number" name="day_to" min="1" max="31" value="{h(filt["day_to"])}" style="width:3.5em" title="終了（空=開始と同じ）">
 </label>
+<label>金額（絶対値・円）
+<input type="number" name="amount_min" min="0" step="1" value="{h(filt.get("amount_min", ""))}" style="width:7em" title="下限（空=条件なし）" placeholder="下限">
+〜
+<input type="number" name="amount_max" min="0" step="1" value="{h(filt.get("amount_max", ""))}" style="width:7em" title="上限（空=条件なし）" placeholder="上限">
+</label>
 <button type="submit">検索</button>
 <a href="/search">クリア</a>
 </form>
-<p style="font-size:13px;color:#666">明細の「検索」からは口座・摘要と金額に応じた収支区分が入ります。収支区分は検索結果を絞り込み、ルール登録にも使います。「カテゴリ」は検索結果の絞り込み用です。下の適用・ルールで選ぶカテゴリは別（付け替え先）です。</p>
+<p style="font-size:13px;color:#666">明細の「検索」からは口座・摘要と金額に応じた収支区分が入ります。収支区分は検索結果を絞り込み、ルール登録にも使います。「カテゴリ」は検索結果の絞り込み用です。下の適用・ルールで選ぶカテゴリは別（付け替え先）です。金額は符号を無視した絶対値（例: 10000円以下 → 上限に10000）で、ルール登録にも使います。</p>
 </div>"""
 
     if not has_filter:
@@ -1633,6 +1664,14 @@ def search_page(q, msg="", err=False):
         summary_parts.append(f"毎月{h(a)}" + (f"〜{h(b)}日" if a != b else "日"))
     if filt.get("filter_category"):
         summary_parts.append(f"カテゴリ「{h(category_label(filt['filter_category']))}」")
+    if filt.get("amount_min") or filt.get("amount_max"):
+        amin, amax = filt.get("amount_min") or "", filt.get("amount_max") or ""
+        if amin and amax:
+            summary_parts.append(f"金額{h(amin)}〜{h(amax)}円")
+        elif amin:
+            summary_parts.append(f"金額{h(amin)}円以上")
+        else:
+            summary_parts.append(f"金額{h(amax)}円以下")
     summary = "、".join(summary_parts) if summary_parts else "（検索条件なし）"
 
     actions = f"""<div class="card"><h3>検索結果への操作</h3>
@@ -1684,6 +1723,12 @@ def _search_page_q(fields, cat="", edit_index=""):
     filter_category = _one_field(fields, "filter_category")
     if filter_category:
         q["filter_category"] = filter_category
+    amount_min = _one_field(fields, "amount_min")
+    if amount_min:
+        q["amount_min"] = amount_min
+    amount_max = _one_field(fields, "amount_max")
+    if amount_max:
+        q["amount_max"] = amount_max
     if edit_index:
         q["edit"] = edit_index
     return q
@@ -1699,6 +1744,7 @@ def _save_rule_from_search(fields):
     rule_account = _one_field(fields, "account")
     direction = _one_field(fields, "direction")
     rdf, rdt = _one_field(fields, "day_from"), _one_field(fields, "day_to")
+    amin_s, amax_s = _one_field(fields, "amount_min"), _one_field(fields, "amount_max")
     edit_index = _one_field(fields, "edit_index")
     if not cat:
         return False, None, None, search_page(fields, "カテゴリを選んでください", True)
@@ -1726,6 +1772,20 @@ def _save_rule_from_search(fields):
         day_from = day_to
     if day_from is not None and day_to is not None and day_from > day_to:
         day_from, day_to = day_to, day_from
+    amount_min = amount_max = None
+    try:
+        if amin_s:
+            amount_min = int(amin_s.replace(",", ""))
+            if amount_min < 0:
+                return False, None, None, search_page(fields, "金額は0以上で指定してください", True)
+        if amax_s:
+            amount_max = int(amax_s.replace(",", ""))
+            if amount_max < 0:
+                return False, None, None, search_page(fields, "金額は0以上で指定してください", True)
+    except ValueError:
+        return False, None, None, search_page(fields, "金額が不正です", True)
+    if amount_min is not None and amount_max is not None and amount_min > amount_max:
+        amount_min, amount_max = amount_max, amount_min
     from kakeibo.categorize import _norm
     new_rule = Rule(
         keyword=_norm(keyword),
@@ -1733,6 +1793,8 @@ def _save_rule_from_search(fields):
         account=_norm(rule_account) if rule_account else "",
         day_from=day_from,
         day_to=day_to,
+        amount_min=amount_min,
+        amount_max=amount_max,
         keyword_raw=keyword,
         account_raw=rule_account,
         direction=direction,
@@ -1748,7 +1810,8 @@ def _save_rule_from_search(fields):
             verb = "更新"
         else:
             add_rule(CFG["rules"], keyword, cat, account=rule_account,
-                     day_from=day_from, day_to=day_to, direction=direction)
+                     day_from=day_from, day_to=day_to, direction=direction,
+                     amount_min=amount_min, amount_max=amount_max)
             verb = "登録"
     except Exception as e:
         return False, None, None, search_page(fields, f"ルール保存に失敗: {e}", True)
@@ -1764,6 +1827,13 @@ def _save_rule_from_search(fields):
             parts.append(f"毎月{a}日")
         else:
             parts.append(f"毎月{a}〜{b}日")
+    if amount_min is not None or amount_max is not None:
+        if amount_min is not None and amount_max is not None:
+            parts.append(f"金額{amount_min}〜{amount_max}円")
+        elif amount_min is not None:
+            parts.append(f"金額{amount_min}円以上")
+        else:
+            parts.append(f"金額{amount_max}円以下")
     return True, verb, parts, None
 
 
@@ -1945,6 +2015,13 @@ def rules_page(msg="", err=False, q=None):
         day = ""
         if r.day_from is not None and r.day_to is not None:
             day = f"{r.day_from}" if r.day_from == r.day_to else f"{r.day_from}〜{r.day_to}"
+        amount = ""
+        if r.amount_min is not None and r.amount_max is not None:
+            amount = f"{r.amount_min}〜{r.amount_max}"
+        elif r.amount_min is not None:
+            amount = f"{r.amount_min}〜"
+        elif r.amount_max is not None:
+            amount = f"〜{r.amount_max}"
         acc = r.account_raw or "（指定なし）"
         # 編集 → 検索ページに条件を載せる
         params = {"q": r.keyword_raw, "edit": str(i), "category": r.category}
@@ -1955,6 +2032,10 @@ def rules_page(msg="", err=False, q=None):
             params["day_from"] = str(r.day_from)
         if r.day_to is not None:
             params["day_to"] = str(r.day_to)
+        if r.amount_min is not None:
+            params["amount_min"] = str(r.amount_min)
+        if r.amount_max is not None:
+            params["amount_max"] = str(r.amount_max)
         edit_url = "/search?" + urlencode(params)
         rows += (
             f'<tr><td><input type="checkbox" class="rule-select" value="{i}"></td>'
@@ -1963,6 +2044,7 @@ def rules_page(msg="", err=False, q=None):
             f"<td>{h(acc)}</td>"
             f"<td>{direction_names[r.direction]}</td>"
             f"<td class=\"n\">{h(day) or '—'}</td>"
+            f"<td class=\"n\">{h(amount) or '—'}</td>"
             f"<td>{h(r.category)}</td>"
             f"<td>"
             f'<a href="{edit_url}">編集</a> '
@@ -2028,8 +2110,8 @@ def rules_page(msg="", err=False, q=None):
 {bulk_form}
 {reapply_form}
 <table>
-<tr><th>選択</th><th>#</th><th>キーワード</th><th>口座</th><th>収支区分</th><th>毎月の日</th><th>カテゴリ</th><th>操作</th></tr>
-{rows or "<tr><td colspan=8>該当するルールがありません</td></tr>"}
+<tr><th>選択</th><th>#</th><th>キーワード</th><th>口座</th><th>収支区分</th><th>毎月の日</th><th>金額</th><th>カテゴリ</th><th>操作</th></tr>
+{rows or "<tr><td colspan=9>該当するルールがありません</td></tr>"}
 </table>
 <p style="font-size:13px;color:#666">保存先: <code>{h(CFG["rules"])}</code> ／ <a href="/search">検索でルール追加</a></p>
 </div>"""

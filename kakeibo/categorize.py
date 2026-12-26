@@ -1,7 +1,9 @@
 """rules.toml のキーワードで自動分類。上から順に最初に一致したものを採用。
 
-ルールは keyword（必須）に加え、任意で account（口座）と day_from/day_to（毎月の日の幅）を指定できる。
+ルールは keyword（必須）に加え、任意で account（口座）、day_from/day_to（毎月の日の幅）、
+amount_min/amount_max（金額の絶対値・円）を指定できる。
 例: 毎月23〜27日・A銀行・摘要に「給与」→ 給与
+例: 摘要に「ATM」・金額10000円以下 → 現金
 旧形式の day のみ指定も day_from=day_to として読み込む。
 """
 from __future__ import annotations
@@ -19,6 +21,8 @@ class Rule:
     account: str = ""  # 空なら口座条件なし
     day_from: int | None = None  # 1-31
     day_to: int | None = None  # 1-31
+    amount_min: int | None = None  # 絶対値の下限（円）
+    amount_max: int | None = None  # 絶対値の上限（円）
     keyword_raw: str = ""
     account_raw: str = ""
     direction: str = ""  # "" = income/expense both, otherwise income | expense
@@ -38,6 +42,27 @@ def _parse_day(v) -> int | None:
     except (TypeError, ValueError):
         pass
     return None
+
+
+def _parse_amount(v) -> int | None:
+    """金額（絶対値・円）。空は None。負数や小数は不正として None。"""
+    if v is None or v == "":
+        return None
+    try:
+        if isinstance(v, str):
+            v = v.strip().replace(",", "")
+        n = int(v)
+        if n < 0:
+            return None
+        return n
+    except (TypeError, ValueError):
+        return None
+
+
+def _normalize_amount_range(amount_min, amount_max):
+    if amount_min is not None and amount_max is not None and amount_min > amount_max:
+        amount_min, amount_max = amount_max, amount_min
+    return amount_min, amount_max
 
 
 def load_rules(path="rules.toml") -> list[Rule]:
@@ -67,12 +92,17 @@ def load_rules(path="rules.toml") -> list[Rule]:
             day_from = day_to
         if day_from is not None and day_to is not None and day_from > day_to:
             day_from, day_to = day_to, day_from
+        amount_min = _parse_amount(r.get("amount_min"))
+        amount_max = _parse_amount(r.get("amount_max"))
+        amount_min, amount_max = _normalize_amount_range(amount_min, amount_max)
         out.append(Rule(
             keyword=_norm(kw),
             category=cat,
             account=_norm(acc) if acc else "",
             day_from=day_from,
             day_to=day_to,
+            amount_min=amount_min,
+            amount_max=amount_max,
             keyword_raw=kw,
             account_raw=acc,
             direction=direction,
@@ -105,6 +135,11 @@ def matching_rule(t: Tx, account: str, rules: list[Rule]) -> Rule | None:
         if rule.day_from is not None and rule.day_to is not None:
             if day is None or not (rule.day_from <= day <= rule.day_to):
                 continue
+        abs_amount = abs(t.amount)
+        if rule.amount_min is not None and abs_amount < rule.amount_min:
+            continue
+        if rule.amount_max is not None and abs_amount > rule.amount_max:
+            continue
         return rule
     return None
 
@@ -117,6 +152,8 @@ def add_rule(
     day_from: int | None = None,
     day_to: int | None = None,
     direction: str = "",
+    amount_min: int | None = None,
+    amount_max: int | None = None,
 ) -> None:
     """rules.toml にルールを1件追記する。"""
     keyword = (keyword or "").strip()
@@ -140,6 +177,15 @@ def add_rule(
         day_from = day_to
     if day_from is not None and day_to is not None and day_from > day_to:
         day_from, day_to = day_to, day_from
+    if amount_min is not None:
+        amount_min = int(amount_min)
+        if amount_min < 0:
+            raise ValueError("amount_min must be >= 0")
+    if amount_max is not None:
+        amount_max = int(amount_max)
+        if amount_max < 0:
+            raise ValueError("amount_max must be >= 0")
+    amount_min, amount_max = _normalize_amount_range(amount_min, amount_max)
 
     def esc(s: str) -> str:
         return s.replace("\\", "\\\\").replace('"', '\\"')
@@ -161,6 +207,10 @@ def add_rule(
     if day_from is not None and day_to is not None:
         lines.append(f"day_from = {day_from}")
         lines.append(f"day_to = {day_to}")
+    if amount_min is not None:
+        lines.append(f"amount_min = {amount_min}")
+    if amount_max is not None:
+        lines.append(f"amount_max = {amount_max}")
     lines.append("")
     path.write_text(existing + "\n".join(lines), encoding="utf-8")
 
@@ -172,7 +222,7 @@ def save_rules(path: str | Path, rules: list[Rule]) -> None:
 
     lines = [
         "# 分類ルール（上から順に最初に一致したものを採用＝先勝ち）",
-        "# keyword 必須。任意: account / day_from / day_to",
+        "# keyword 必須。任意: account / day_from / day_to / amount_min / amount_max",
         "",
     ]
     for r in rules:
@@ -189,6 +239,10 @@ def save_rules(path: str | Path, rules: list[Rule]) -> None:
         if r.day_from is not None and r.day_to is not None:
             lines.append(f"day_from = {r.day_from}")
             lines.append(f"day_to = {r.day_to}")
+        if r.amount_min is not None:
+            lines.append(f"amount_min = {r.amount_min}")
+        if r.amount_max is not None:
+            lines.append(f"amount_max = {r.amount_max}")
         lines.append("")
     Path(path).write_text("\n".join(lines), encoding="utf-8")
 
