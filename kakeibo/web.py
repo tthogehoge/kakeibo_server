@@ -1810,6 +1810,14 @@ def do_rules(fields):
 
 
 class H(BaseHTTPRequestHandler):
+    def handle(self):
+        # 応答の途中でブラウザーが接続を閉じること（移動・再読み込み・中止）は
+        # 正常な動作なので、トレースバックを出さずに接続を終える。
+        try:
+            super().handle()
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            self.close_connection = True
+
     def _send(self, html, code=200):
         b = html.encode(); self.send_response(code)
         self.send_header("Content-Type", "text/html; charset=utf-8"); self.send_header("Content-Length", str(len(b)))
