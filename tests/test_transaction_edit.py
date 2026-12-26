@@ -58,6 +58,27 @@ class TransactionEditTest(unittest.TestCase):
         form = web.transaction_edit_page(str(self.tx_id))
         self.assertIn('name="description" value="食料品"', form)
         self.assertIn('name="amount" value="-100"', form)
+        self.assertIn("詳細（読み取り専用）", form)
+        self.assertIn("残高: なし", form)
+        self.assertIn(f"UID: <code>{self.uid}</code>", form)
+        self.assertIn("取込ファイル: gnucash.csv", form)
+        self.assertIn("取込日時:", form)
+
+    def test_edit_page_shows_balance_and_import_details(self):
+        con = connect(self.db_path)
+        tx = Tx(date(2024, 2, 1), "残高あり摘要", -500, 12000)
+        insert_many(con, "ろうきん", [tx], lambda *_: "食費", "bank.csv")
+        row = con.execute(
+            "SELECT id,uid FROM transactions WHERE description=?", ("残高あり摘要",)
+        ).fetchone()
+        con.close()
+
+        form = web.transaction_edit_page(str(row["id"]))
+        self.assertIn("残高: 12,000 円", form)
+        self.assertIn(f"UID: <code>{row['uid']}</code>", form)
+        self.assertIn("取込ファイル: bank.csv", form)
+        self.assertIn("取込日時:", form)
+        self.assertNotIn('name="balance"', form)
 
     def test_deleting_imported_transaction_keeps_reimport_tombstone(self):
         self.assertTrue(web.delete_transaction(self.tx_id))
@@ -220,6 +241,27 @@ class TransactionEditTest(unittest.TestCase):
             self.assertIn(description, html)
         self.assertIn("4件", html)
         self.assertIn("一致数</th>", html)
+
+    def test_no_balance_dash_variant_descriptions_are_candidates(self):
+        con = connect(self.db_path)
+        con.executemany(
+            "INSERT INTO transactions(uid,account,date,description,amount,balance,category) "
+            "VALUES(?,?,?,?,?,?,?)",
+            (
+                ("dash-ascii", "中国銀行", "2018-12-25", "ミツイイ-アンドエスシ", 509489, None, "給与"),
+                ("dash-minus", "中国銀行", "2018-12-25", "ミツイイ−アンドエスシス", 509489, 123456, "給与"),
+            ),
+        )
+        con.commit()
+        con.close()
+
+        groups = web._duplicate_candidate_groups()
+        self.assertEqual(len(groups), 1)
+        self.assertEqual(len(groups[0]["rows"]), 2)
+        html = web.duplicates_page()
+        self.assertIn("ミツイイ-アンドエスシ", html)
+        self.assertIn("ミツイイ−アンドエスシス", html)
+        self.assertIn("摘要類似・要確認", html)
 
     def test_similar_descriptions_with_different_balances_are_not_candidates(self):
         con = connect(self.db_path)

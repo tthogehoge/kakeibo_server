@@ -155,7 +155,10 @@ class DashboardTest(unittest.TestCase):
 
         html = web.transactions({})
         self.assertIn('class="inline transaction-category-form"', html)
-        self.assertIn('class="transaction-category-label"', html)
+        self.assertNotIn('class="transaction-category-label"', html)
+        self.assertIn('data-saved-category="食費"', html)
+        self.assertRegex(html, r'<option value="食費"[^>]*selected')
+        self.assertNotIn("label.textContent", html)
         self.assertIn('fetch(form.action', html)
         self.assertNotIn('onchange="this.form.submit()"', html)
 

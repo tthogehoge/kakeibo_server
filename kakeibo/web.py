@@ -427,7 +427,7 @@ def transactions(q, msg=""):
         )
         trs += (f'<tr><td>{r["date"]}</td><td>{h(r["account"])}</td><td>{h(r["description"])}</td>'
                 f'<td class="n {cls(r["amount"])}">{yen(r["amount"])}</td>'
-                f'<td><span class="transaction-category-label">{h(category_label(r["category"] or ""))}</span><br>'
+                f'<td>'
                 f'<form class="inline transaction-category-form" method="post" action="/category">'
                 f'<input type="hidden" name="id" value="{r["id"]}">'
                 f'<input type="hidden" name="back" value="{back}">'
@@ -451,7 +451,6 @@ def transactions(q, msg=""):
 document.querySelectorAll(".transaction-category-form").forEach(form => {{
   const select = form.querySelector('select[name="category"]');
   const cell = form.closest("td");
-  const label = cell.querySelector(".transaction-category-label");
   const status = cell.querySelector(".category-save-status");
   select.addEventListener("change", async () => {{
     const previous = select.dataset.savedCategory;
@@ -468,7 +467,6 @@ document.querySelectorAll(".transaction-category-form").forEach(form => {{
         ? await response.json() : {{}};
       if (!response.ok) throw new Error(result.error || "カテゴリを保存できませんでした");
       select.dataset.savedCategory = select.value;
-      label.textContent = select.selectedOptions[0].textContent;
       status.textContent = "保存しました";
     }} catch (error) {{
       select.value = previous;
@@ -484,8 +482,20 @@ document.querySelectorAll(".transaction-category-form").forEach(form => {{
     return page("明細", body, msg)
 
 
+_DUPLICATE_DESCRIPTION_DASHES = str.maketrans({
+    "‐": "-",
+    "‑": "-",
+    "‒": "-",
+    "–": "-",
+    "—": "-",
+    "―": "-",
+    "−": "-",
+})
+
+
 def _duplicate_description_key(description):
     value = unicodedata.normalize("NFKC", description or "").casefold()
+    value = value.translate(_DUPLICATE_DESCRIPTION_DASHES)
     if value.startswith("振込"):
         value = value[len("振込"):]
     return "".join(value.split())
@@ -670,7 +680,13 @@ def transaction_edit_page(tx_id, msg="", err=False):
         f'<option value="{h(c)}"{" selected" if c == row["category"] else ""}>{h(category_label(c))}</option>'
         for c in categories
     )
+    balance_display = f"{yen(row['balance'])} 円" if row["balance"] is not None else "なし"
     body = f"""<div class="card"><h3>取引を編集</h3>
+<p><b>詳細（読み取り専用）</b></p>
+<p>残高: {balance_display}</p>
+<p>UID: <code>{h(row['uid'])}</code></p>
+<p>取込ファイル: {h(row['source'] or 'なし')}</p>
+<p>取込日時: {h(row['imported_at'] or 'なし')}</p>
 <form method="post" action="/transaction/edit">
 <input type="hidden" name="id" value="{row['id']}">
 <p><label>日付 <input type="date" name="date" value="{h(row['date'])}" required></label></p>
