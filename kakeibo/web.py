@@ -1279,6 +1279,7 @@ def _search_filters(q):
     date_from, date_to = g("date_from"), g("date_to")
     account, desc, direction = g("account"), g("q"), g("direction")
     day_from, day_to = g("day_from"), g("day_to")
+    filter_category = g("filter_category")
     sql, args = "SELECT * FROM transactions WHERE 1=1", []
     if date_from:
         sql += " AND date>=?"; args.append(date_from)
@@ -1292,6 +1293,19 @@ def _search_filters(q):
         sql += " AND amount>0"
     elif direction == "expense":
         sql += " AND amount<0"
+    if filter_category:
+        children = _CATS["subcategories"].get(_CATS["kind_of"].get(filter_category, ""), {})
+        descendants = children.get(filter_category, [])
+        if descendants:
+            values = [filter_category] + descendants
+            sql += " AND category IN (" + ",".join("?" for _ in values) + ")"
+            args.extend(values)
+        elif filter_category in ("未分類", "収入(未分類)"):
+            # 空・NULL も未分類扱い
+            sql += " AND (category=? OR category IS NULL OR category='')"
+            args.append(filter_category)
+        else:
+            sql += " AND category=?"; args.append(filter_category)
     d0 = d1 = None
     try:
         if day_from:
@@ -1315,11 +1329,12 @@ def _search_filters(q):
         "account": account, "q": desc,
         "day_from": day_from, "day_to": day_to,
         "direction": direction,
+        "filter_category": filter_category,
     }
 
 
 def search_page(q, msg="", err=False):
-    """日付・口座・摘要・毎月の日で検索。一括適用とルール登録。"""
+    """日付・口座・摘要・カテゴリ・毎月の日で検索。一括適用とルール登録。"""
     def _gq(k):
         v = q.get(k, "")
         if isinstance(v, list):
@@ -1370,8 +1385,16 @@ def search_page(q, msg="", err=False):
         f'<option value="income"{" selected" if selected_direction == "income" else ""}>収入</option>'
         f'<option value="expense"{" selected" if selected_direction == "expense" else ""}>支出</option>'
     )
-    # 検索条件の hidden（カテゴリは検索条件ではないので入れない）
+    # 検索条件の hidden（適用先カテゴリ name=category は別。filter_category は検索条件）
     hidden = "".join(f'<input type="hidden" name="{k}" value="{h(v)}">' for k, v in filt.items() if v)
+    filter_cat = filt.get("filter_category", "")
+    filter_cat_opts = (
+        '<option value="">カテゴリ: すべて</option>'
+        + "".join(
+            f'<option value="{h(c)}"{" selected" if c == filter_cat else ""}>'
+            f'{h(category_label(c))}</option>' for c in catall
+        )
+    )
     form = f"""<div class="card"><h3>検索</h3>
 <form class="filters" method="get" action="/search">
 <label>開始日 <input type="date" name="date_from" value="{h(filt["date_from"])}"></label>
@@ -1379,6 +1402,7 @@ def search_page(q, msg="", err=False):
 <select name="account">{acct_opts}</select>
 <input name="q" placeholder="摘要（部分一致）" value="{h(filt["q"])}" size="20">
 <label>収支区分 <select name="direction">{direction_options}</select></label>
+<select name="filter_category">{filter_cat_opts}</select>
 {edit_query}{edit_category_query}
 <label>毎月の日
 <input type="number" name="day_from" min="1" max="31" value="{h(filt["day_from"])}" style="width:3.5em" title="開始（空=条件なし）">
@@ -1388,7 +1412,7 @@ def search_page(q, msg="", err=False):
 <button type="submit">検索</button>
 <a href="/search">クリア</a>
 </form>
-<p style="font-size:13px;color:#666">明細の「検索」からは口座・摘要と金額に応じた収支区分が入ります。収支区分は検索結果を絞り込み、ルール登録にも使います。カテゴリは検索条件には使用せず、下の適用・ルールで選択します。</p>
+<p style="font-size:13px;color:#666">明細の「検索」からは口座・摘要と金額に応じた収支区分が入ります。収支区分は検索結果を絞り込み、ルール登録にも使います。「カテゴリ」は検索結果の絞り込み用です。下の適用・ルールで選ぶカテゴリは別（付け替え先）です。</p>
 </div>"""
 
     if not has_filter:
@@ -1410,7 +1434,7 @@ def search_page(q, msg="", err=False):
         f'<option value="{h(c)}"{" selected" if c == selected_cat else ""}>'
         f'{h(category_label(c))}</option>' for c in catall
     )
-    # 検索条件の要約（ルールに使われる内容）
+    # 検索条件の要約（ルールに使われる内容 + カテゴリ絞り込み）
     summary_parts = []
     if filt["q"]:
         summary_parts.append(f"摘要に「{h(filt['q'])}」")
@@ -1421,6 +1445,8 @@ def search_page(q, msg="", err=False):
     if filt["day_from"] or filt["day_to"]:
         a, b = filt["day_from"] or filt["day_to"], filt["day_to"] or filt["day_from"]
         summary_parts.append(f"毎月{h(a)}" + (f"〜{h(b)}日" if a != b else "日"))
+    if filt.get("filter_category"):
+        summary_parts.append(f"カテゴリ「{h(category_label(filt['filter_category']))}」")
     summary = "、".join(summary_parts) if summary_parts else "（検索条件なし）"
 
     actions = f"""<div class="card"><h3>検索結果への操作</h3>
@@ -1469,6 +1495,9 @@ def _search_page_q(fields, cat="", edit_index=""):
     direction = _one_field(fields, "direction")
     if direction:
         q["direction"] = direction
+    filter_category = _one_field(fields, "filter_category")
+    if filter_category:
+        q["filter_category"] = filter_category
     if edit_index:
         q["edit"] = edit_index
     return q

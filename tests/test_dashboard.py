@@ -290,11 +290,52 @@ class DashboardTest(unittest.TestCase):
         self.assertIn("category=%E9%A3%9F%E8%B2%BB", html)
         self.assertNotIn("category=%E6%9C%AA%E5%88%86%E9%A1%9E", html)
 
-    def test_search_page_has_no_category_filter_field(self):
+    def test_search_page_has_category_filter_field(self):
         html = web.search_page({"account": ["A銀行"], "q": ["コンビニ"]})
-        self.assertNotIn('title="検索結果の絞り込みには使いません', html)
-        self.assertNotIn('name="category" title=', html)
+        self.assertIn('name="filter_category"', html)
         self.assertIn('name="category"', html)  # 適用・ルール用カテゴリは残す
+        self.assertIn("カテゴリ: すべて", html)
+
+    def test_search_filter_by_category_and_bulk_apply(self):
+        con = connect(self.db_path)
+        con.execute(
+            "INSERT INTO transactions(uid,account,date,description,amount,category) "
+            "VALUES(?,?,?,?,?,?)",
+            ("fc1", "A銀行", "2024-03-01", "店A", -100, "未分類"),
+        )
+        con.execute(
+            "INSERT INTO transactions(uid,account,date,description,amount,category) "
+            "VALUES(?,?,?,?,?,?)",
+            ("fc2", "A銀行", "2024-03-02", "店B", -200, "食費"),
+        )
+        con.execute(
+            "INSERT INTO transactions(uid,account,date,description,amount,category) "
+            "VALUES(?,?,?,?,?,?)",
+            ("fc3", "A銀行", "2024-03-03", "店C", -300, ""),
+        )
+        con.commit()
+        con.close()
+        html = web.search_page({"filter_category": ["未分類"]})
+        self.assertIn("店A", html)
+        self.assertIn("店C", html)  # 空カテゴリも未分類扱い
+        self.assertNotIn("店B", html)
+        html = web.do_search_apply({
+            "filter_category": ["未分類"],
+            "category": ["食費"],
+            "also_rule": [""],
+        })
+        self.assertIn("件に「食費」を適用しました", html)
+        con = connect(self.db_path)
+        cats = {
+            r["description"]: r["category"]
+            for r in con.execute(
+                "SELECT description, category FROM transactions WHERE uid LIKE 'fc%'"
+            )
+        }
+        con.close()
+        self.assertEqual(cats["店A"], "食費")
+        self.assertEqual(cats["店C"], "食費")
+        self.assertEqual(cats["店B"], "食費")  # もともと食費
 
     def test_search_page_and_rule_with_day_account(self):
         from datetime import date
