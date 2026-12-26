@@ -26,14 +26,17 @@ CFG = {
 _CATS = load_categories(CFG["categories"])
 CATS = _CATS["all"]
 NEUTRAL_CATS = _CATS["neutral"]
+# 通常の収入・支出集計から除外（振替 + 大型収支）
+EXCLUDED_CATS = _CATS["excluded"]
 
 
 def reload_categories():
     """categories.toml を再読み込みして CATS / NEUTRAL_CATS を更新する。"""
-    global CATS, NEUTRAL_CATS, _CATS
+    global CATS, NEUTRAL_CATS, EXCLUDED_CATS, _CATS
     _CATS = load_categories(CFG["categories"])
     CATS = _CATS["all"]
     NEUTRAL_CATS = _CATS["neutral"]
+    EXCLUDED_CATS = _CATS["excluded"]
     return _CATS
 
 
@@ -96,7 +99,7 @@ def page(title, body, msg="", err=False):
     m = f'<div class="msg{" err" if err else ""}">{h(msg)}</div>' if msg else ""
     return f"""<!doctype html><html lang="ja"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>{h(title)} - 家計簿</title><style>{CSS}</style>
-<header><b>家計簿</b><a href="/">ダッシュボード</a><a href="/transactions">明細</a><a href="/accounts">口座</a><a href="/duplicates">重複候補</a><a href="/search">検索</a><a href="/categories">カテゴリ</a><a href="/rules">ルール</a><a href="/import">取り込み</a></header>
+<header><b>家計簿</b><a href="/">ダッシュボード</a><a href="/transactions">明細</a><a href="/accounts">口座</a><a href="/duplicates">重複候補</a><a href="/search">検索</a><a href="/large">大型収支</a><a href="/categories">カテゴリ</a><a href="/rules">ルール</a><a href="/import">取り込み</a></header>
 <main>{m}{body}</main><div id="pie-tooltip" class="pie-tooltip"></div>
 <script>
 const pieTooltip=document.getElementById("pie-tooltip");
@@ -272,19 +275,19 @@ def asset_chart(rows):
 
 def dashboard(q):
     con = connect(CFG["db"])
-    neutral = tuple(NEUTRAL_CATS)
-    not_neutral = (" AND (category IS NULL OR category NOT IN (%s))" % ",".join("?" * len(neutral))) if neutral else ""
+    excluded = tuple(EXCLUDED_CATS)
+    not_excluded = (" AND (category IS NULL OR category NOT IN (%s))" % ",".join("?" * len(excluded))) if excluded else ""
 
     def sum_by(date_length, where="", args=()):
         return con.execute(
             f"SELECT substr(date,1,{date_length}) m,"
-            " COALESCE(SUM(CASE WHEN amount>0" + not_neutral + " THEN amount END),0) inc,"
-            " COALESCE(SUM(CASE WHEN amount<0" + not_neutral + " THEN amount END),0) exp,"
-            " COALESCE(SUM(CASE WHEN 1=1" + not_neutral + " THEN amount END),0) net"
+            " COALESCE(SUM(CASE WHEN amount>0" + not_excluded + " THEN amount END),0) inc,"
+            " COALESCE(SUM(CASE WHEN amount<0" + not_excluded + " THEN amount END),0) exp,"
+            " COALESCE(SUM(CASE WHEN 1=1" + not_excluded + " THEN amount END),0) net"
             + " FROM transactions"
             + (f" WHERE {where}" if where else "")
             + " GROUP BY m ORDER BY m",
-            ((neutral * 3) + args) if neutral else args,
+            ((excluded * 3) + args) if excluded else args,
         ).fetchall()
 
     months = sum_by(7)
@@ -347,10 +350,10 @@ def dashboard(q):
 
     cat_sql = (f"SELECT category, SUM(amount) s FROM transactions WHERE amount<0"
                f"{' AND ' + category_where if category_where else ''}"
-               f"{not_neutral}"
+               f"{not_excluded}"
                " GROUP BY category ORDER BY s")
     cats = rollup_category_rows(
-        con.execute(cat_sql, category_args + neutral).fetchall()
+        con.execute(cat_sql, category_args + excluded).fetchall()
     )
     tot = -sum(c["s"] for c in cats) or 1
     income_items = []
@@ -358,9 +361,9 @@ def dashboard(q):
     if view in ("month", "day"):
         income_rows = con.execute(
             "SELECT category, SUM(amount) s FROM transactions "
-            "WHERE amount>0 AND " + category_where + not_neutral +
+            "WHERE amount>0 AND " + category_where + not_excluded +
             " GROUP BY category ORDER BY s DESC",
-            category_args + neutral,
+            category_args + excluded,
         ).fetchall()
         income_items = [
             {"name": r["category"], "value": r["s"]}
@@ -1004,6 +1007,160 @@ def do_import(fields, files):
 
 
 
+
+def large_page(q):
+    """大型収入・大型支出の集計（通常のダッシュボード収支からは除外）。"""
+    con = connect(CFG["db"])
+    li = tuple(_CATS["large_income_all"])
+    le = tuple(_CATS["large_expense_all"])
+    months = [r["m"] for r in con.execute(
+        "SELECT DISTINCT substr(date,1,7) m FROM transactions ORDER BY m"
+    )]
+    years = sorted({m[:4] for m in months})
+    selected_year = q.get("year", [""])[0]
+    if selected_year and selected_year not in years:
+        selected_year = years[-1] if years else ""
+    selected_month = q.get("month", [""])[0] if selected_year else ""
+    if selected_month:
+        try:
+            month_date = date.fromisoformat(selected_month + "-01")
+            if (not selected_month.startswith(selected_year + "-")
+                    or month_date.strftime("%Y-%m") != selected_month):
+                selected_month = ""
+        except (TypeError, ValueError):
+            selected_month = ""
+    if q.get("period", [""])[0] == "all":
+        selected_year = selected_month = ""
+
+    if selected_month:
+        where, args, scope, filt = "substr(date,1,7)=?", (selected_month,), selected_month, f"month={selected_month}"
+        date_len = 10
+        table_label = "日"
+    elif selected_year:
+        where, args, scope, filt = "substr(date,1,4)=?", (selected_year,), f"{selected_year}年", f"year={selected_year}"
+        date_len = 7
+        table_label = "月"
+    else:
+        where, args, scope, filt = "1=1", (), "全期間", ""
+        date_len = 4
+        table_label = "年"
+
+    def sum_kind(cats):
+        if not cats:
+            return []
+        placeholders = ",".join("?" * len(cats))
+        sql = (
+            f"SELECT substr(date,1,{date_len}) m, category, SUM(amount) s "
+            f"FROM transactions WHERE category IN ({placeholders})"
+        )
+        a = list(cats)
+        if where != "1=1":
+            sql += " AND " + where
+            a.extend(args)
+        sql += " GROUP BY m, category ORDER BY m"
+        return con.execute(sql, a).fetchall()
+
+    income_rows = sum_kind(li)
+    expense_rows = sum_kind(le)
+
+    def by_period(rows):
+        totals = {}
+        for r in rows:
+            totals[r["m"]] = totals.get(r["m"], 0) + r["s"]
+        return totals
+
+    inc_by = by_period(income_rows)
+    exp_by = by_period(expense_rows)
+    periods = sorted(set(inc_by) | set(exp_by))
+    if selected_year and not selected_month:
+        periods = [f"{selected_year}-{n:02d}" for n in range(1, 13)]
+    trs = ""
+    for m in periods:
+        inc = inc_by.get(m, 0)
+        exp = exp_by.get(m, 0)
+        if table_label == "年":
+            link_q = f"year={m}"
+        elif table_label == "月":
+            link_q = f"month={m}"
+        elif table_label == "日":
+            link_q = f"day={m}"
+        else:
+            link_q = filt
+        trs += (
+            f'<tr><td>{h(m)}</td>'
+            f'<td class="n {cls(inc)}">{yen(inc)}</td>'
+            f'<td class="n {cls(exp)}">{yen(exp)}</td>'
+            f'<td class="n {cls(inc+exp)}">{yen(inc+exp)}</td>'
+            f'<td><a href="/transactions?{h(link_q)}">明細</a></td></tr>'
+        )
+    total_inc = sum(inc_by.values())
+    total_exp = sum(exp_by.values())
+
+    def cat_table(rows, title):
+        rolled = {}
+        for r in rows:
+            cat = r["category"] or "未分類"
+            parent = _CATS["parent_of"].get(cat, cat)
+            rolled[parent] = rolled.get(parent, 0) + r["s"]
+        items = sorted(rolled.items(), key=lambda x: abs(x[1]), reverse=True)
+        body_rows = "".join(
+            f'<tr><td><a href="/transactions?{h(filt + ("&" if filt else "") + urlencode({"category": name}))}">'
+            f'{h(category_label(name))}</a></td>'
+            f'<td class="n {cls(val)}">{yen(val)}</td></tr>'
+            for name, val in items
+        ) or '<tr><td colspan=2>該当なし</td></tr>'
+        return (
+            f'<div class="card"><h3>{h(title)}（{h(scope)}）</h3>'
+            f'<table><tr><th>カテゴリ</th><th class="n">合計</th></tr>{body_rows}</table></div>'
+        )
+
+    year_opts = f'<option value=""{" selected" if not selected_year else ""}>全期間</option>' + "".join(
+        f'<option value="{year}"{" selected" if year == selected_year else ""}>{year}年</option>'
+        for year in reversed(years)
+    )
+    month_opts = '<option value="">（年の集計）</option>'
+    if selected_year:
+        month_opts += "".join(
+            f'<option value="{selected_year}-{n:02d}"'
+            f'{" selected" if selected_month == f"{selected_year}-{n:02d}" else ""}>'
+            f'{n}月</option>'
+            for n in range(1, 13)
+        )
+    note = (
+        "ボーナス以外の大口入金や住宅購入など、通常の収支から外したい取引向けです。"
+        "カテゴリは <a href=\"/categories\">カテゴリ</a> で「大型収入」「大型支出」に分類してください。"
+    )
+    filters = (
+        f'<div class="card"><h3>大型収支</h3>'
+        f'<p style="font-size:13px;color:#666">{note}</p>'
+        f'<form class="filters" method="get" action="/large">'
+        f'<label>年 <select name="year" onchange="this.form.submit()">{year_opts}</select></label>'
+        f'<label>月 <select name="month" onchange="this.form.submit()">{month_opts}</select></label>'
+        f'<a href="/large?period=all">全期間</a>'
+        f'</form></div>'
+    )
+    summary = (
+        f'<div class="card"><h3>期間合計（{h(scope)}）</h3>'
+        f'<table><tr><th>区分</th><th class="n">金額</th></tr>'
+        f'<tr><td>大型収入</td><td class="n {cls(total_inc)}">{yen(total_inc)}</td></tr>'
+        f'<tr><td>大型支出</td><td class="n {cls(total_exp)}">{yen(total_exp)}</td></tr>'
+        f'<tr><td>差引</td><td class="n {cls(total_inc + total_exp)}">{yen(total_inc + total_exp)}</td></tr>'
+        f'</table></div>'
+    )
+    period_table = (
+        f'<div class="card"><h3>{h(table_label)}別</h3>'
+        f'<table><tr><th>{h(table_label)}</th><th class="n">大型収入</th><th class="n">大型支出</th>'
+        f'<th class="n">差引</th><th>明細</th></tr>'
+        f'{trs or "<tr><td colspan=5>該当なし</td></tr>"}'
+        f'</table></div>'
+    )
+    con.close()
+    body = filters + summary + period_table
+    body += cat_table(income_rows, "大型収入の内訳")
+    body += cat_table(expense_rows, "大型支出の内訳")
+    return page("大型収支", body)
+
+
 def categories_page(msg="", err=False):
     """カテゴリとサブカテゴリを編集する。"""
     c = reload_categories()
@@ -1011,10 +1168,15 @@ def categories_page(msg="", err=False):
         "expense": c["expense"],
         "income": c["income"],
         "neutral": c["neutral_roots"],
+        "large_income": c["large_income"],
+        "large_expense": c["large_expense"],
     }
 
     def row(name, kind, parent="", has_children=False):
-        kind_names = {"expense": "支出", "income": "収入", "neutral": "振替"}
+        kind_names = {
+            "expense": "支出", "income": "収入", "neutral": "振替",
+            "large_income": "大型収入", "large_expense": "大型支出",
+        }
         parents = [] if has_children else [item for item in roots_by_kind[kind] if item != name]
         move_options = (
             f'<option value=""{" selected" if not parent else ""}>カテゴリに昇格</option>'
@@ -1075,7 +1237,10 @@ def categories_page(msg="", err=False):
         )
 
     parent_options = '<option value="">親なし（新しいカテゴリ）</option>'
-    for kind, title in (("expense", "支出"), ("income", "収入"), ("neutral", "振替")):
+    for kind, title in (
+        ("expense", "支出"), ("income", "収入"), ("neutral", "振替"),
+        ("large_income", "大型収入"), ("large_expense", "大型支出"),
+    ):
         parent_options += f'<optgroup label="{title}">' + "".join(
             f'<option value="{h(name)}">{h(name)}</option>' for name in roots_by_kind[kind]
         ) + "</optgroup>"
@@ -1087,6 +1252,8 @@ def categories_page(msg="", err=False):
 <option value="expense">支出</option>
 <option value="income">収入</option>
 <option value="neutral">振替（収支に含めない）</option>
+<option value="large_income">大型収入（通常収支に含めない）</option>
+<option value="large_expense">大型支出（通常収支に含めない）</option>
 </select>
 <select name="parent">""" + parent_options + """</select>
 <button type="submit">追加</button>
@@ -1096,6 +1263,10 @@ def categories_page(msg="", err=False):
     body += section("収入", "income", c["income"])
     body += section("振替（収入・支出に含めない）", "neutral", roots_by_kind["neutral"],
                     "口座間の移動など。ダッシュボードの収入・支出・差引から除外されます。")
+    body += section("大型収入（通常の収入に含めない）", "large_income", roots_by_kind["large_income"],
+                    "ボーナス以外の大口入金など。ダッシュボードの収入から除外し、「大型収支」ページで確認します。")
+    body += section("大型支出（通常の支出に含めない）", "large_expense", roots_by_kind["large_expense"],
+                    "住宅購入など大口出金。ダッシュボードの支出から除外し、「大型収支」ページで確認します。")
     body += '<p style="font-size:13px;color:#666">サブカテゴリは同じ親カテゴリの集計に含まれます。移動時は既存取引も新しい親へ分類し直します。分類変更では親のサブカテゴリも一緒に変更し、サブカテゴリ単体の変更時は親から独立させます。変更は categories.toml に保存されます。</p>'
     return page("カテゴリ", body, msg, err)
 
@@ -1111,11 +1282,22 @@ def do_categories(fields):
     c = reload_categories()
     expense, income = list(c["expense"]), list(c["income"])
     neutral = list(c["neutral_roots"])
-    roots = {"expense": expense, "income": income, "neutral": neutral}
+    large_income = list(c["large_income"])
+    large_expense = list(c["large_expense"])
+    roots = {
+        "expense": expense, "income": income, "neutral": neutral,
+        "large_income": large_income, "large_expense": large_expense,
+    }
     subcategories = {
         group: {root: list(children) for root, children in parents.items()}
         for group, parents in c["subcategories"].items()
     }
+
+    def _save_cats():
+        save_categories(
+            CFG["categories"], expense, income, neutral, subcategories,
+            large_income=large_income, large_expense=large_expense,
+        )
 
     if action == "add":
         if not name:
@@ -1132,7 +1314,7 @@ def do_categories(fields):
             subcategories[kind].setdefault(parent, []).append(name)
         else:
             roots[kind].append(name)
-        save_categories(CFG["categories"], expense, income, neutral, subcategories)
+        _save_cats()
         reload_categories()
         return categories_page(
             f"{'サブカテゴリ' if parent else 'カテゴリ'}を追加しました: {name}"
@@ -1177,7 +1359,7 @@ def do_categories(fields):
         rule_count = sum(rule.category == name for rule in rules)
         if rule_count:
             save_rules(CFG["rules"], updated_rules)
-        save_categories(CFG["categories"], expense, income, neutral, subcategories)
+        _save_cats()
         reload_categories()
         if LAST_CATEGORY == name:
             LAST_CATEGORY = new_name
@@ -1204,9 +1386,12 @@ def do_categories(fields):
             if children:
                 subcategories[new_kind][name] = children
         roots[new_kind].append(name)
-        save_categories(CFG["categories"], expense, income, neutral, subcategories)
+        _save_cats()
         reload_categories()
-        kind_names = {"expense": "支出", "income": "収入", "neutral": "振替"}
+        kind_names = {
+            "expense": "支出", "income": "収入", "neutral": "振替",
+            "large_income": "大型収入", "large_expense": "大型支出",
+        }
         note = "（サブカテゴリから独立）" if old_parent else ""
         return categories_page(
             f"{name} を {kind_names[new_kind]}に変更しました{note}"
@@ -1243,7 +1428,7 @@ def do_categories(fields):
         else:
             roots[kind].append(name)
 
-        save_categories(CFG["categories"], expense, income, neutral, subcategories)
+        _save_cats()
         reload_categories()
         return categories_page(
             f"{name} を {parent + ' のサブカテゴリ' if parent else 'カテゴリ'}に移動しました"
@@ -1263,7 +1448,7 @@ def do_categories(fields):
                 del subcategories[kind][parent]
         else:
             roots[kind].remove(name)
-        save_categories(CFG["categories"], expense, income, neutral, subcategories)
+        _save_cats()
         reload_categories()
         return categories_page(f"削除しました: {name}")
     return categories_page("不明な操作です", True)
@@ -2040,6 +2225,7 @@ class H(BaseHTTPRequestHandler):
             elif u.path == "/transaction/edit":
                 self._send(transaction_edit_page(q.get("id", [""])[0]))
             elif u.path == "/search": self._send(search_page(q))
+            elif u.path == "/large": self._send(large_page(q))
             elif u.path == "/categories": self._send(categories_page())
             elif u.path == "/rules":
                 ok = q.get("ok", [""])[0]
@@ -2120,6 +2306,6 @@ if __name__ == "__main__":
     ap.add_argument("--port", type=int, default=8000)
     a = ap.parse_args()
     CFG.update(db=a.db, profiles=a.profiles, rules=a.rules, categories=a.categories)
-    _c = load_categories(a.categories)
-    CATS, NEUTRAL_CATS = _c["all"], _c["neutral"]
+    CFG["categories"] = a.categories
+    reload_categories()
     serve(host=a.host, port=a.port)

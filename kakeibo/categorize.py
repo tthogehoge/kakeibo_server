@@ -197,12 +197,26 @@ def save_rules(path: str | Path, rules: list[Rule]) -> None:
 DEFAULT_EXPENSE = ["食費", "住居", "光熱費", "通信費", "交通費", "日用品", "通販", "医療", "娯楽", "未分類"]
 DEFAULT_INCOME = ["給与", "賞与", "配当", "利息", "その他収入", "収入(未分類)"]
 DEFAULT_NEUTRAL = ["振替", "移動", "除外"]
+DEFAULT_LARGE_INCOME = ["大型収入"]
+DEFAULT_LARGE_EXPENSE = ["大型支出"]
+
+KIND_ORDER = ("expense", "income", "neutral", "large_income", "large_expense")
+
+
+def _kind_all(roots, subcategories, kind):
+    return list(roots) + [
+        child
+        for children in subcategories.get(kind, {}).values()
+        for child in children
+    ]
 
 
 def load_categories(path="categories.toml") -> dict:
     """categories.toml を読み、カテゴリと2階層のサブカテゴリを返す。"""
     expense, income, neutral = list(DEFAULT_EXPENSE), list(DEFAULT_INCOME), list(DEFAULT_NEUTRAL)
-    subcategories = {"expense": {}, "income": {}, "neutral": {}}
+    # 既存 categories.toml にキーが無い場合は空（後方互換）。新規時のみデフォルト名を入れる。
+    large_income, large_expense = [], []
+    subcategories = {k: {} for k in KIND_ORDER}
     p = Path(path)
     if p.exists():
         with open(p, "rb") as f:
@@ -213,18 +227,31 @@ def load_categories(path="categories.toml") -> dict:
             income = list(d["income"])
         if "neutral" in d:
             neutral = list(d["neutral"])
+        if "large_income" in d:
+            large_income = list(d["large_income"])
+        if "large_expense" in d:
+            large_expense = list(d["large_expense"])
         for kind in subcategories:
             subcategories[kind] = {
                 parent: list(children)
                 for parent, children in d.get("subcategories", {}).get(kind, {}).items()
             }
+    else:
+        large_income = list(DEFAULT_LARGE_INCOME)
+        large_expense = list(DEFAULT_LARGE_EXPENSE)
 
-    roots_by_kind = {"expense": expense, "income": income, "neutral": neutral}
-    neutral_all = neutral + [
-        child
-        for children in subcategories["neutral"].values()
-        for child in children
-    ]
+    roots_by_kind = {
+        "expense": expense,
+        "income": income,
+        "neutral": neutral,
+        "large_income": large_income,
+        "large_expense": large_expense,
+    }
+    neutral_all = _kind_all(neutral, subcategories, "neutral")
+    large_income_all = _kind_all(large_income, subcategories, "large_income")
+    large_expense_all = _kind_all(large_expense, subcategories, "large_expense")
+    # ダッシュボードの通常収支から除外するカテゴリ
+    excluded = frozenset(neutral_all + large_income_all + large_expense_all)
     root_names = [name for names in roots_by_kind.values() for name in names]
     if len(root_names) != len(set(root_names)):
         raise ValueError("カテゴリ名は重複できません")
@@ -258,6 +285,11 @@ def load_categories(path="categories.toml") -> dict:
         "income": income,
         "neutral": frozenset(neutral_all),
         "neutral_roots": neutral,
+        "large_income": large_income,
+        "large_expense": large_expense,
+        "large_income_all": frozenset(large_income_all),
+        "large_expense_all": frozenset(large_expense_all),
+        "excluded": excluded,
         "all": all_cats,
         "subcategories": subcategories,
         "parent_of": parent_of,
@@ -265,7 +297,8 @@ def load_categories(path="categories.toml") -> dict:
     }
 
 
-def save_categories(path, expense, income, neutral, subcategories=None) -> None:
+def save_categories(path, expense, income, neutral, subcategories=None,
+                    large_income=None, large_expense=None) -> None:
     """categories.toml に書き出す（標準ライブラリのみ）。"""
     def esc(s):
         return json.dumps(str(s), ensure_ascii=False)
@@ -278,9 +311,23 @@ def save_categories(path, expense, income, neutral, subcategories=None) -> None:
         return "[\n" + body + "\n]"
 
     neutral_list = list(neutral) if isinstance(neutral, (set, frozenset)) else list(neutral)
+    li = list(large_income) if large_income is not None else list(DEFAULT_LARGE_INCOME)
+    le = list(large_expense) if large_expense is not None else list(DEFAULT_LARGE_EXPENSE)
+    # 既存ファイルに large_* が無い呼び出しでは、ファイル上の値を維持する
+    existing = Path(path)
+    if existing.exists() and (large_income is None or large_expense is None):
+        try:
+            with open(existing, "rb") as f:
+                d = tomllib.load(f)
+            if large_income is None and "large_income" in d:
+                li = list(d["large_income"])
+            if large_expense is None and "large_expense" in d:
+                le = list(d["large_expense"])
+        except Exception:
+            pass
     parts = [
         "# カテゴリ定義（Webのカテゴリ編集ページからも変更できます）",
-        "# 支出 / 収入 / 振替（収入・支出に含めない）",
+        "# 支出 / 収入 / 振替・大型収支（通常の収入・支出に含めない）",
         "",
         f"expense = {fmt(expense)}",
         "",
@@ -288,8 +335,12 @@ def save_categories(path, expense, income, neutral, subcategories=None) -> None:
         "",
         f"neutral = {fmt(neutral_list)}",
         "",
+        f"large_income = {fmt(li)}",
+        "",
+        f"large_expense = {fmt(le)}",
+        "",
     ]
-    for kind in ("expense", "income", "neutral"):
+    for kind in KIND_ORDER:
         parents = (subcategories or {}).get(kind, {})
         if not parents:
             continue
