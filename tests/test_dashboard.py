@@ -25,21 +25,59 @@ class DashboardTest(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def test_default_dashboard_uses_yearly_view(self):
+    def test_default_dashboard_uses_all_period_yearly_view(self):
         html = web.dashboard({})
-        self.assertIn("年別収支", html)
+        self.assertIn("全期間収支", html)
+        self.assertIn("カテゴリ別支出（全期間）", html)
         self.assertIn(">2023<", html)
         self.assertIn(">2024<", html)
         self.assertIn(">2025<", html)
         self.assertNotIn(">2024-01<", html)
+        self.assertIn('name="year"', html)
+        self.assertIn("全期間</option>", html)
 
-    def test_monthly_view_shows_selected_years_twelve_months(self):
-        html = web.dashboard({"period": ["month"], "year": ["2024"]})
+    def test_year_selection_shows_twelve_months(self):
+        html = web.dashboard({"year": ["2024"]})
         self.assertIn("2024年 月別収支", html)
+        self.assertIn("カテゴリ別支出（2024年）", html)
         self.assertIn('<option value="2024-01"', html)
         self.assertIn('<option value="2024-12"', html)
+        self.assertIn(">2024-01<", html)
+        self.assertIn(">2024-12<", html)
+        self.assertIn('name="month"', html)
 
-    def test_monthly_view_shows_income_and_expense_charts(self):
+    def test_year_selection_shows_income_and_expense_charts(self):
+        con = connect(self.db_path)
+        con.execute(
+            "INSERT INTO transactions(uid,account,date,description,amount,category) "
+            "VALUES(?,?,?,?,?,?)",
+            ("year-income", "bank", "2024-02-01", "income", 1000, "給与"),
+        )
+        con.commit()
+        con.close()
+
+        html = web.dashboard({"year": ["2024"]})
+        self.assertIn("2024年 の収入・支出内訳", html)
+        self.assertIn("収入内訳", html)
+        self.assertIn("支出内訳", html)
+        self.assertEqual(html.count('aria-label="カテゴリ別円グラフ"'), 2)
+        self.assertIn("/transactions?year=2024&category=", html)
+
+    def test_month_selection_shows_daily_view(self):
+        html = web.dashboard({"year": ["2024"], "month": ["2024-01"]})
+        self.assertIn("2024-01 日別収支", html)
+        self.assertIn("カテゴリ別支出（2024-01）", html)
+        self.assertIn("<th>日</th>", html)
+        self.assertIn(">2024-01-01<", html)
+        self.assertIn(">2024-01-15<", html)
+        self.assertIn(">2024-01-31<", html)
+        self.assertIn("/transactions?month=2024-01&day=2024-01-15", html)
+        self.assertIn("資産推移（2024-01）", html)
+        filtered = web.transactions({"month": ["2024-01"], "day": ["2024-01-15"]})
+        self.assertIn("2024-01-15", filtered)
+        self.assertNotIn("2024-05-20", filtered)
+
+    def test_daily_view_shows_income_and_expense_charts(self):
         html = web.dashboard({
             "period": ["month"],
             "year": ["2024"],
@@ -53,15 +91,16 @@ class DashboardTest(unittest.TestCase):
         self.assertIn('class="pie-slice"', html)
         self.assertIn("data-tooltip=", html)
         self.assertIn("pie-tooltip", html)
+        self.assertIn("/transactions?month=2024-01&category=", html)
 
     def test_dashboard_shows_asset_trend(self):
         html = web.dashboard({"period": ["month"], "year": ["2024"], "month": ["2024-05"]})
-        self.assertIn("資産推移（2024年）", html)
+        self.assertIn("資産推移（2024-05）", html)
         self.assertIn("最新資産", html)
         self.assertIn("前期間比", html)
         self.assertIn("aria-label=\"資産推移\"", html)
 
-    def test_dashboard_renders_year_with_only_neutral_transactions(self):
+    def test_dashboard_renders_month_with_only_neutral_transactions(self):
         con = connect(self.db_path)
         con.execute(
             "INSERT INTO transactions(uid,account,date,description,amount,category) "
@@ -71,9 +110,9 @@ class DashboardTest(unittest.TestCase):
         con.commit()
         con.close()
 
-        html = web.dashboard({"period": ["year"], "year": ["2018"]})
-        self.assertIn("2018", html)
-        self.assertIn("年別収支", html)
+        html = web.dashboard({"year": ["2018"]})
+        self.assertIn("2018年 月別収支", html)
+        self.assertIn(">2018-01<", html)
 
 
     def test_neutral_category_excluded_from_income_expense(self):
@@ -92,7 +131,7 @@ class DashboardTest(unittest.TestCase):
         con.close()
         html = web.dashboard({"period": ["month"], "year": ["2024"], "month": ["2024-01"]})
         self.assertIn("食費", html)
-        self.assertIn(">2024-01<", html)
+        self.assertIn(">2024-01-15<", html)
         self.assertNotIn(">振替<", html)
 
     def test_default_categories_include_bonus_and_dividend(self):

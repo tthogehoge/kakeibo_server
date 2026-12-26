@@ -1,6 +1,6 @@
 """標準ライブラリのみのWeb UI。  python -m kakeibo.web  → http://127.0.0.1:8000"""
 from __future__ import annotations
-import argparse, tempfile, os, math, json
+import argparse, tempfile, os, math, json, calendar
 from datetime import date
 from dataclasses import replace
 import unicodedata
@@ -123,7 +123,7 @@ def bar_chart(rows):
     return "".join(s)
 
 
-def pie_chart(items, month):
+def pie_chart(items, month, year=""):
     """カテゴリ別の金額を円グラフと凡例で表示する。"""
     if not items:
         return "<p>データがありません。</p>"
@@ -132,6 +132,7 @@ def pie_chart(items, month):
     total = sum(item["value"] for item in items)
     if total <= 0:
         return "<p>データがありません。</p>"
+    scope = f"year={year}" if year else f"month={month}"
 
     segments = []
     legend = []
@@ -160,7 +161,7 @@ def pie_chart(items, month):
             )
         legend.append(
             f'<tr><td><span class="pie-dot" style="background:{color}"></span>'
-            f'<a href="/transactions?month={h(month)}&category={urlencode({"category": item["name"]})[9:]}">'
+            f'<a href="/transactions?{h(scope)}&category={urlencode({"category": item["name"]})[9:]}">'
             f'{h(item["name"])}</a></td>'
             f'<td>{yen(value)}円</td><td>{share * 100:.1f}%</td></tr>'
         )
@@ -172,7 +173,7 @@ def pie_chart(items, month):
             f'{"".join(legend)}</table>')
 
 
-def asset_trend(con, period, selected_year):
+def asset_trend(con, view, selected_year, selected_month=""):
     """口座残高を優先し、残高未登録の口座は取引累計で資産推移を計算する。"""
     txs = con.execute(
         "SELECT account,date,amount,balance FROM transactions ORDER BY date,id"
@@ -180,7 +181,13 @@ def asset_trend(con, period, selected_year):
     if not txs:
         return []
 
-    if period == "month":
+    if view == "day":
+        year_number, month_number = map(int, selected_month.split("-"))
+        labels = [
+            f"{selected_month}-{day:02d}"
+            for day in range(1, calendar.monthrange(year_number, month_number)[1] + 1)
+        ]
+    elif view == "month":
         labels = [f"{selected_year}-{month:02d}" for month in range(1, 13)]
     else:
         labels = sorted({r["date"][:4] for r in txs})
@@ -188,7 +195,12 @@ def asset_trend(con, period, selected_year):
     accounts = sorted({r["account"] for r in txs})
     trend = []
     for label in labels:
-        end = f"{label}-31" if len(label) == 7 else f"{label}-12-31"
+        if len(label) == 7:
+            end = f"{label}-31"
+        elif len(label) == 10:
+            end = label
+        else:
+            end = f"{label}-12-31"
         asset = 0
         for account in accounts:
             account_rows = [r for r in txs if r["account"] == account and r["date"] <= end]
@@ -252,38 +264,50 @@ def dashboard(q):
     con = connect(CFG["db"])
     neutral = tuple(NEUTRAL_CATS)
     not_neutral = (" AND (category IS NULL OR category NOT IN (%s))" % ",".join("?" * len(neutral))) if neutral else ""
-    months = con.execute(
-        "SELECT substr(date,1,7) m,"
-        " COALESCE(SUM(CASE WHEN amount>0" + not_neutral + " THEN amount END),0) inc,"
-        " COALESCE(SUM(CASE WHEN amount<0" + not_neutral + " THEN amount END),0) exp,"
-        " COALESCE(SUM(CASE WHEN 1=1" + not_neutral + " THEN amount END),0) net"
-        " FROM transactions GROUP BY m ORDER BY m",
-        (neutral * 3) if neutral else (),
-    ).fetchall()
-    years = sorted({m["m"][:4] for m in months})
-    period = q.get("period", ["year"])[0]
-    if period not in ("year", "month"):
-        period = "year"
 
-    selected_year = q.get("year", [years[-1] if years else ""])[0]
-    if selected_year not in years:
-        selected_year = years[-1] if years else ""
-
-    if period == "year":
-        rows = con.execute(
-            "SELECT substr(date,1,4) m,"
+    def sum_by(date_length, where="", args=()):
+        return con.execute(
+            f"SELECT substr(date,1,{date_length}) m,"
             " COALESCE(SUM(CASE WHEN amount>0" + not_neutral + " THEN amount END),0) inc,"
             " COALESCE(SUM(CASE WHEN amount<0" + not_neutral + " THEN amount END),0) exp,"
             " COALESCE(SUM(CASE WHEN 1=1" + not_neutral + " THEN amount END),0) net"
-            " FROM transactions GROUP BY m ORDER BY m",
-            (neutral * 3) if neutral else (),
+            + " FROM transactions"
+            + (f" WHERE {where}" if where else "")
+            + " GROUP BY m ORDER BY m",
+            ((neutral * 3) + args) if neutral else args,
         ).fetchall()
-        table_label = "年"
-        category_where = "substr(date,1,4)=?"
-        category_args = (selected_year,) if selected_year else ("",)
-        category_scope = f"{selected_year}年" if selected_year else "年"
-        category_filter = f"year={selected_year}" if selected_year else ""
+
+    months = sum_by(7)
+    years = sorted({m["m"][:4] for m in months})
+    selected_year = q.get("year", [""])[0]
+    if selected_year and selected_year not in years:
+        selected_year = years[-1] if years else ""
+    selected_month = q.get("month", [""])[0] if selected_year else ""
+    if selected_month:
+        try:
+            month_date = date.fromisoformat(selected_month + "-01")
+            if (not selected_month.startswith(selected_year + "-")
+                    or month_date.strftime("%Y-%m") != selected_month):
+                selected_month = ""
+        except (TypeError, ValueError):
+            selected_month = ""
+    if q.get("period", [""])[0] == "all":
+        selected_year = selected_month = ""
+    if selected_month:
+        view = "day"
+    elif selected_year:
+        view = "month"
     else:
+        view = "all"
+
+    if view == "all":
+        rows = sum_by(4)
+        table_label = "年"
+        category_where = ""
+        category_args = ()
+        category_scope = "全期間"
+        category_filter = ""
+    elif view == "month":
         month_map = {m["m"]: m for m in months if m["m"].startswith(selected_year + "-")}
         rows = []
         for month_number in range(1, 13):
@@ -292,30 +316,41 @@ def dashboard(q):
             rows.append({"m": month, "inc": m["inc"] if m else 0,
                          "exp": m["exp"] if m else 0, "net": m["net"] if m else 0})
         table_label = "月"
-        sel = q.get("month", [months[-1]["m"] if months else ""])[0]
-        if not sel.startswith(selected_year + "-"):
-            sel = f"{selected_year}-12" if selected_year else ""
+        category_where = "substr(date,1,4)=?"
+        category_args = (selected_year,)
+        category_scope = f"{selected_year}年"
+        category_filter = f"year={selected_year}"
+    else:
+        day_map = {r["m"]: r for r in sum_by(10, "substr(date,1,7)=?", (selected_month,))}
+        year_number, month_number = map(int, selected_month.split("-"))
+        rows = []
+        for day_number in range(1, calendar.monthrange(year_number, month_number)[1] + 1):
+            day = f"{selected_month}-{day_number:02d}"
+            r = day_map.get(day)
+            rows.append({"m": day, "inc": r["inc"] if r else 0,
+                         "exp": r["exp"] if r else 0, "net": r["net"] if r else 0})
+        table_label = "日"
         category_where = "substr(date,1,7)=?"
-        category_args = (sel,)
-        category_scope = sel
-        category_filter = f"month={sel}"
+        category_args = (selected_month,)
+        category_scope = selected_month
+        category_filter = f"month={selected_month}"
 
     cat_sql = (f"SELECT category, SUM(amount) s FROM transactions WHERE amount<0"
-               f"{' AND ' + category_where if selected_year else ''}"
+               f"{' AND ' + category_where if category_where else ''}"
                f"{not_neutral}"
                " GROUP BY category ORDER BY s")
     cats = rollup_category_rows(
-        con.execute(cat_sql, (category_args if selected_year else ()) + neutral).fetchall()
+        con.execute(cat_sql, category_args + neutral).fetchall()
     )
     tot = -sum(c["s"] for c in cats) or 1
     income_items = []
     expense_items = []
-    if period == "month" and selected_year:
+    if view in ("month", "day"):
         income_rows = con.execute(
             "SELECT category, SUM(amount) s FROM transactions "
-            "WHERE amount>0 AND substr(date,1,7)=?" + not_neutral +
+            "WHERE amount>0 AND " + category_where + not_neutral +
             " GROUP BY category ORDER BY s DESC",
-            (sel,) + neutral,
+            category_args + neutral,
         ).fetchall()
         income_items = [
             {"name": r["category"], "value": r["s"]}
@@ -323,46 +358,68 @@ def dashboard(q):
         ]
         expense_items = [{"name": r["category"] or "未分類", "value": -r["s"]} for r in cats]
 
-    asset_rows = asset_trend(con, period, selected_year)
+    asset_rows = asset_trend(con, view, selected_year, selected_month)
     asset_current = asset_rows[-1]["value"] if asset_rows else 0
     asset_previous = asset_rows[-2]["value"] if len(asset_rows) > 1 else 0
     asset_change = asset_current - asset_previous
-    year_opts = "".join(f'<option value="{year}"{" selected" if year == selected_year else ""}>{year}年</option>' for year in reversed(years))
-    month_opts = "".join(f'<option value="{selected_year}-{month_number:02d}"'
-                         f'{" selected" if f"{selected_year}-{month_number:02d}" == category_args[0] else ""}'
-                         f'>{month_number}月</option>' for month_number in range(1, 13)) if period == "month" else ""
-    period_opts = "".join(
-        f'<option value="{value}"{" selected" if value == period else ""}>{label}</option>'
-        for value, label in (("year", "年別"), ("month", "月別"))
+    year_opts = f'<option value=""{" selected" if not selected_year else ""}>全期間</option>' + "".join(
+        f'<option value="{year}"{" selected" if year == selected_year else ""}>{year}年</option>'
+        for year in reversed(years)
     )
-    control = f'<form class="filters" method="get">'
-    control += f'<select name="period" onchange="this.form.submit()">{period_opts}</select>'
-    control += f'<select name="year" onchange="this.form.submit()">{year_opts}</select>' if selected_year else ""
-    control += f'<select name="month" onchange="this.form.submit()">{month_opts}</select>' if period == "month" else ""
+    month_opts = ""
+    if selected_year:
+        month_opts = '<option value="">すべて</option>'
+        for month_number in range(1, 13):
+            month = f"{selected_year}-{month_number:02d}"
+            month_opts += (
+                f'<option value="{month}"{" selected" if month == selected_month else ""}>'
+                f'{month_number}月</option>'
+            )
+    control = '<form class="filters" method="get">'
+    control += f'<label>年 <select name="year" onchange="this.form.submit()">{year_opts}</select></label>'
+    if selected_year:
+        control += f'<label>月 <select name="month" onchange="this.form.submit()">{month_opts}</select></label>'
     control += '</form>'
 
     trs = ""
     for r in reversed(rows):
-        link = f"/transactions?month={r['m']}" if table_label == "月" else f"/?period=month&year={r['m']}"
+        if view == "all":
+            link = f"/?year={r['m']}"
+        elif view == "month":
+            link = f"/?year={selected_year}&month={r['m']}"
+        else:
+            link = f"/transactions?month={selected_month}&day={r['m']}"
         trs += f'<tr><td><a href="{link}">{r["m"]}</a></td><td class="n pos">{yen(r["inc"] or 0)}</td>' \
                f'<td class="n neg">{yen(r["exp"] or 0)}</td><td class="n {cls(r["net"])}">{yen(r["net"])}</td></tr>'
-    crow = "".join(f'<tr><td><a href="/transactions?{category_filter}&{urlencode({"category": c["category"] or ""})}">'
+    category_query = f"{category_filter}&" if category_filter else ""
+    crow = "".join(f'<tr><td><a href="/transactions?{category_query}{urlencode({"category": c["category"] or ""})}">'
                    f'{h(c["category"] or "")}</a></td>'
                    f'<td class="n neg">{yen(c["s"])}</td><td style="width:45%"><div style="background:#d9534f;height:10px;width:{-c["s"] / tot * 100:.1f}%"></div></td>'
                    f'<td class="n">{-c["s"] / tot * 100:.1f}%</td></tr>' for c in cats)
     breakdown = ""
-    if period == "month" and selected_year:
-        breakdown = f"""<div class="card"><h3>{h(sel)} の収入・支出内訳</h3>
+    if view in ("month", "day"):
+        pie_year = selected_year if view == "month" else ""
+        breakdown = f"""<div class="card"><h3>{h(category_scope)} の収入・支出内訳</h3>
 <div class="pie-grid">
-<div class="pie-card"><h4>収入内訳</h4>{pie_chart(income_items, sel)}</div>
-<div class="pie-card"><h4>支出内訳</h4>{pie_chart(expense_items, sel)}</div>
+<div class="pie-card"><h4>収入内訳</h4>{pie_chart(income_items, selected_month, pie_year)}</div>
+<div class="pie-card"><h4>支出内訳</h4>{pie_chart(expense_items, selected_month, pie_year)}</div>
 </div></div>"""
-    asset_scope = f"{selected_year}年" if period == "month" and selected_year else "全期間"
+    if view == "day":
+        asset_scope = selected_month
+    elif view == "month":
+        asset_scope = f"{selected_year}年"
+    else:
+        asset_scope = "全期間"
     asset_section = f"""<div class="card"><h3>資産推移（{asset_scope}）</h3>
 <div class="asset-summary"><span>最新資産 <strong class="{cls(asset_current)}">{yen(asset_current)}円</strong></span>
 <span>前期間比 <strong class="{cls(asset_change)}">{'+' if asset_change > 0 else ''}{yen(asset_change)}円</strong></span></div>
 {asset_chart(asset_rows)}</div>"""
-    body = f"""<div class="card"><h3>{"年別収支" if period == "year" else f"{selected_year}年 月別収支"}</h3>{control}{bar_chart(rows)}
+    heading = (
+        "全期間収支" if view == "all"
+        else f"{selected_year}年 月別収支" if view == "month"
+        else f"{selected_month} 日別収支"
+    )
+    body = f"""<div class="card"><h3>{heading}</h3>{control}{bar_chart(rows)}
 <table><tr><th>{table_label}</th><th class="n">収入</th><th class="n">支出</th><th class="n">差引</th></tr>{trs}</table></div>
 {breakdown}
 {asset_section}
@@ -377,7 +434,7 @@ def transactions(q, msg=""):
     g = lambda k: q.get(k, [""])[0]
     sql, args = "SELECT * FROM transactions WHERE 1=1", []
     for k, col in (("month", "substr(date,1,7)"), ("year", "substr(date,1,4)"),
-                   ("account", "account")):
+                   ("day", "substr(date,1,10)"), ("account", "account")):
         if g(k): sql += f" AND {col}=?"; args.append(g(k))
     if g("q"): sql += " AND description LIKE ?"; args.append(f"%{g('q')}%")
     if g("category"):
