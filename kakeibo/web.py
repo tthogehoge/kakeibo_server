@@ -494,7 +494,7 @@ function confirmMerge(form) {{
             f'<input type="hidden" name="old" value="{h(a["old_name"])}"><button>解除</button></form></td></tr>'
             for a in aliases)
         body += f"""<div class="card"><h3>取り込み時の読み替え</h3>
-<p style="font-size:13px;color:#666">変更前の名前で取り込んだ明細は、変更後の口座に入ります。解除しても取り込み済みの明細は変わりません。</p>
+<p style="font-size:13px;color:#666">変更前の名前で取り込んだ明細は、変更後の口座に入ります。解除すると旧名との重複照合もしなくなるため、同じファイルの再取り込みで重複することがあります。</p>
 <table><tr><th>取り込み時の口座名</th><th>保存先</th><th></th></tr>{items}</table></div>"""
     return page("口座", body, msg, err)
 
@@ -509,7 +509,7 @@ def do_rename_account(fields):
         try:
             merged = bool(con.execute(
                 "SELECT 1 FROM transactions WHERE account=? LIMIT 1", (new,)).fetchone())
-            rename_account(con, old, new)
+            kept = rename_account(con, old, new)
         finally:
             con.close()
     except ValueError as e:
@@ -526,6 +526,8 @@ def do_rename_account(fields):
     msg = f"口座「{old}」を「{new}」に{'統合' if merged else '変更'}しました"
     if changed:
         msg += f"（ルール{changed}件も更新）"
+    if kept:
+        msg += f"\nUIDを再計算できず元のままの明細: {kept}件（編集した明細、統合先と同じ内容の明細など）"
     return accounts_page(msg)
 
 

@@ -2,6 +2,7 @@
 from __future__ import annotations
 import hashlib, os, sqlite3
 from collections import Counter
+from datetime import date
 from pathlib import Path
 from .parse import Tx
 
@@ -65,8 +66,37 @@ def _uid(account, t: Tx, n: int) -> str:
     return hashlib.sha1(s.encode()).hexdigest()
 
 
-def rename_account(con, old: str, new: str) -> None:
-    """口座名を変更する。new が既存の口座なら統合する。"""
+def _former_names(con, name: str) -> list[str]:
+    return [r[0] for r in con.execute(
+        "SELECT old_name FROM account_aliases WHERE new_name=?", (name,))]
+
+
+def _recompute_uids(con, names: list[str], new: str, old: str) -> int:
+    """口座 old の明細のUIDを new で作り直し、作り直せなかった件数を返す。
+
+    出現番号は保存していないので、現在の内容から元のUIDを再現できる番号を探す。
+    編集した明細は再現できず、統合先に同じUIDがある明細とともに元のUIDを残す。
+    """
+    kept = 0
+    rows = con.execute(
+        "SELECT id,uid,date,description,amount FROM transactions WHERE account=? ORDER BY id",
+        (old,)).fetchall()
+    for r in rows:
+        t = Tx(date.fromisoformat(r["date"]), r["description"], r["amount"])
+        n = next((n for n in range(1, 1001)
+                  if any(_uid(name, t, n) == r["uid"] for name in names)), None)
+        if n is None or not con.execute(
+            "UPDATE OR IGNORE transactions SET uid=? WHERE id=?", (_uid(new, t, n), r["id"])
+        ).rowcount:
+            kept += 1
+    return kept
+
+
+def rename_account(con, old: str, new: str) -> int:
+    """口座名を変更してUIDを再計算する。new が既存の口座なら統合する。
+
+    戻り値はUIDを再計算できなかった明細の件数。
+    """
     if not new:
         raise ValueError("新しい口座名を入力してください")
     if old == new:
@@ -74,7 +104,7 @@ def rename_account(con, old: str, new: str) -> None:
     with con:
         if not con.execute("SELECT 1 FROM transactions WHERE account=? LIMIT 1", (old,)).fetchone():
             raise ValueError(f"口座「{old}」がありません")
-        # UIDは変えないので、同じファイルを再取り込みしても重複しない
+        kept = _recompute_uids(con, [old] + _former_names(con, old), new, old)
         con.execute("UPDATE transactions SET account=? WHERE account=?", (new, old))
         con.execute(
             "INSERT OR IGNORE INTO deleted_transaction_keys(account,date,amount,balance) "
@@ -85,6 +115,7 @@ def rename_account(con, old: str, new: str) -> None:
         con.execute("DELETE FROM account_aliases WHERE old_name=?", (new,))
         con.execute("UPDATE account_aliases SET new_name=? WHERE new_name=?", (new, old))
         con.execute("INSERT OR REPLACE INTO account_aliases(old_name,new_name) VALUES(?,?)", (old, new))
+    return kept
 
 
 def insert_many(con, account: str, txs: list[Tx], categorize, source: str = "") -> tuple[int, int]:
@@ -93,12 +124,17 @@ def insert_many(con, account: str, txs: list[Tx], categorize, source: str = "") 
         "SELECT new_name FROM account_aliases WHERE old_name=?", (account,)
     ).fetchone()
     name = alias[0] if alias else account
+    # 削除記録や編集済みの明細は旧名のUIDのままなので、旧名でも照合する
+    former = _former_names(con, name)
     for t in txs:
         k = (t.date, t.amount, t.description)
         seen[k] += 1
-        uid = _uid(account, t, seen[k])
+        uid = _uid(name, t, seen[k])
+        uids = [uid] + [_uid(n, t, seen[k]) for n in former]
+        marks = ",".join("?" * len(uids))
         if con.execute(
-            "SELECT 1 FROM deleted_transactions WHERE uid=?", (uid,)
+            f"SELECT 1 FROM deleted_transactions WHERE uid IN ({marks}) "
+            f"UNION ALL SELECT 1 FROM transactions WHERE uid IN ({marks})", uids * 2
         ).fetchone():
             skipped += 1
             continue

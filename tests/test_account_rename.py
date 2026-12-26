@@ -40,6 +40,22 @@ class AccountRenameTest(unittest.TestCase):
         self.assertEqual(self.add("A", Tx(date(2024, 2, 1), "new", -1)), (1, 0))
         self.assertEqual(self.accounts()[-1], "C")
 
+    def test_uids_are_recomputed_for_changed_profile(self):
+        txs = [Tx(date(2024, 1, 1), "same", -100), Tx(date(2024, 1, 1), "same", -100),
+               Tx(date(2024, 1, 2), "edited", -200), Tx(date(2024, 1, 3), "deleted", -300)]
+        self.add("A", *txs)
+        self.con.execute("UPDATE transactions SET description='memo' WHERE description='edited'")
+        self.con.commit()
+        uid = self.con.execute("SELECT uid FROM transactions WHERE description='deleted'").fetchone()[0]
+        web.delete_transaction(self.con.execute(
+            "SELECT id FROM transactions WHERE uid=?", (uid,)).fetchone()[0])
+        self.assertEqual(rename_account(self.con, "A", "B"), 1)
+        self.assertEqual(self.add("B", *txs), (0, 4))
+        self.assertEqual(self.add("A", *txs), (0, 4))
+        # 読み替えがなくても、再計算したUIDは新しい名前の設定と一致する
+        self.con.execute("DELETE FROM account_aliases")
+        self.assertEqual(self.add("B", *txs[:2]), (0, 2))
+
     def test_rename_back_removes_redirect(self):
         self.add("A", Tx(date(2024, 1, 1), "x", -1))
         rename_account(self.con, "A", "B")
