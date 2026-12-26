@@ -614,6 +614,8 @@ def _period_controls(con, q, year, month, day):
 def transactions(q, msg=""):
     con = connect(CFG["db"])
     g = lambda k: q.get(k, [""])[0]
+    show_balance = bool(g("account"))
+    balance_header = '<th class="n">残高</th>' if show_balance else ""
     sql, args = "FROM transactions WHERE 1=1", []
     year, month, day = _period(q)
     for value, col in ((year, "substr(date,1,4)"), (month, "substr(date,1,7)"),
@@ -699,8 +701,13 @@ def transactions(q, msg=""):
             if r["balance"] is not None
             else "この明細を削除しますか？残高なしのため摘要が変わると再取り込みされる可能性があります。"
         )
+        balance_display = yen(r["balance"]) if r["balance"] is not None else "なし"
+        balance_cell = (
+            f'<td class="n {cls(r["balance"])}">{balance_display}</td>' if show_balance else ""
+        )
         trs += (f'<tr><td>{r["date"]}</td><td>{h(r["account"])}</td><td>{h(r["description"])}</td>'
                 f'<td class="n {cls(r["amount"])}">{yen(r["amount"])}</td>'
+                f'{balance_cell}'
                 f'<td>'
                 f'<form class="inline transaction-category-form" method="post" action="/category">'
                 f'<input type="hidden" name="id" value="{r["id"]}">'
@@ -719,7 +726,7 @@ def transactions(q, msg=""):
 <input name="q" placeholder="摘要を検索" value="{h(g('q'))}"><button>絞り込み</button> <a href="/transactions">クリア</a></form>
 <p>{count}件 / 合計 <b class="{cls(total)}">{yen(total)}</b> 円（500件ずつ表示）</p>
 <p style="font-size:13px;color:#666">「検索」で同口座・同摘要の明細を全期間から開き、金額に応じて収支区分も選択します。給与・賞与などは検索画面で「毎月の日」に幅を付けてルール登録できます。</p>
-<table><thead><tr><th>日付</th><th>口座</th><th>摘要</th><th class="n">金額</th><th>カテゴリ</th></tr></thead><tbody id="transaction-rows">{trs}</tbody></table>
+<table><thead><tr><th>日付</th><th>口座</th><th>摘要</th><th class="n">金額</th>{balance_header}<th>カテゴリ</th></tr></thead><tbody id="transaction-rows">{trs}</tbody></table>
 <div id="transaction-pagination">{pagination}</div>
 <span id="transaction-scroll-status" role="status" aria-live="polite"></span></div>
 <script>

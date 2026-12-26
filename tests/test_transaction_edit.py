@@ -80,6 +80,22 @@ class TransactionEditTest(unittest.TestCase):
         self.assertIn("取込日時:", form)
         self.assertNotIn('name="balance"', form)
 
+    def test_transactions_list_shows_recorded_balance(self):
+        con = connect(self.db_path)
+        tx = Tx(date(2024, 2, 1), "残高あり摘要", -500, 12000)
+        insert_many(con, "ろうきん", [tx], lambda *_: "食費", "bank.csv")
+        con.close()
+
+        html = web.transactions({"account": ["ろうきん"]})
+        self.assertIn('<th class="n">残高</th>', html)
+        self.assertIn('<td class="n pos">12,000</td>', html)
+        self.assertIn(">なし</td>", html)
+
+        all_accounts = web.transactions({})
+        self.assertNotIn('<th class="n">残高</th>', all_accounts)
+        self.assertNotIn('<td class="n pos">12,000</td>', all_accounts)
+        self.assertNotIn(">なし</td>", all_accounts)
+
     def test_deleting_imported_transaction_keeps_reimport_tombstone(self):
         self.assertTrue(web.delete_transaction(self.tx_id))
 
