@@ -200,15 +200,19 @@ class DashboardTest(unittest.TestCase):
         self.assertNotIn("label.textContent", html)
         self.assertIn('fetch(form.action', html)
         self.assertNotIn('onchange="this.form.submit()"', html)
+        form_data = "const body = new URLSearchParams(new FormData(form));"
+        self.assertIn(form_data, html)
+        self.assertLess(html.index(form_data), html.index("select.disabled = true;"))
+        self.assertIn("body: body", html)
 
-        self.assertTrue(web.set_category({"id": str(tx_id), "category": "娯楽"}))
+        self.assertTrue(web.set_category({"id": str(tx_id), "category": "定期"}))
         self.assertFalse(web.set_category({"id": "999999", "category": "娯楽"}))
         con = connect(self.db_path)
         category = con.execute(
             "SELECT category FROM transactions WHERE id=?", (tx_id,)
         ).fetchone()[0]
         con.close()
-        self.assertEqual(category, "娯楽")
+        self.assertEqual(category, "定期")
 
 
 

@@ -691,6 +691,7 @@ document.querySelectorAll(".transaction-category-form").forEach(form => {{
   const status = cell.querySelector(".category-save-status");
   select.addEventListener("change", async () => {{
     const previous = select.dataset.savedCategory;
+    const body = new URLSearchParams(new FormData(form));
     select.disabled = true;
     status.classList.remove("error");
     status.textContent = "保存中...";
@@ -698,7 +699,7 @@ document.querySelectorAll(".transaction-category-form").forEach(form => {{
       const response = await fetch(form.action, {{
         method: "POST",
         headers: {{ "Accept": "application/json" }},
-        body: new URLSearchParams(new FormData(form))
+        body: body
       }});
       const result = response.headers.get("content-type")?.includes("application/json")
         ? await response.json() : {{}};
