@@ -63,6 +63,13 @@ class DashboardTest(unittest.TestCase):
         self.assertEqual(html.count('aria-label="カテゴリ別円グラフ"'), 2)
         self.assertIn("/transactions?year=2024&category=", html)
 
+    def test_breakdown_is_displayed_before_period_table(self):
+        html = web.dashboard({"year": ["2024"]})
+        self.assertLess(
+            html.index('id="dashboard-income-expense-breakdown"'),
+            html.index("2024年 月別収支"),
+        )
+
     def test_year_unclassified_income_link_shows_empty_categories(self):
         con = connect(self.db_path)
         con.executemany(
@@ -653,6 +660,46 @@ class DashboardTest(unittest.TestCase):
         ).fetchone()
         con.close()
         self.assertEqual(row[0], "配当")
+
+    def test_transactions_bulk_category_change(self):
+        con = connect(self.db_path)
+        ids = {}
+        for uid, category in (("bulk-a", "食費"), ("bulk-b", "食費"), ("bulk-c", "住居")):
+            cursor = con.execute(
+                "INSERT INTO transactions(uid,account,date,description,amount,category) "
+                "VALUES(?,?,?,?,?,?)",
+                (uid, "A銀行", "2024-02-01", uid, -100, category),
+            )
+            ids[uid] = cursor.lastrowid
+        con.commit()
+        con.close()
+
+        html = web.transactions({})
+        self.assertIn('id="bulk-category-form"', html)
+        self.assertIn('action="/transactions/bulk-category"', html)
+        self.assertIn('name="ids"', html)
+        self.assertIn('form="bulk-category-form"', html)
+
+        result = web.do_bulk_set_category({
+            "ids": [str(ids["bulk-a"]), str(ids["bulk-b"])],
+            "category": ["娯楽"],
+            "back": ["year=2024"],
+        })
+        self.assertIn("2件のカテゴリを「娯楽」に変更しました", result)
+        con = connect(self.db_path)
+        categories = {
+            row["uid"]: row["category"]
+            for row in con.execute(
+                "SELECT uid,category FROM transactions WHERE uid LIKE 'bulk-%'"
+            )
+        }
+        con.close()
+        self.assertEqual(categories, {
+            "bulk-a": "娯楽", "bulk-b": "娯楽", "bulk-c": "住居",
+        })
+
+        empty = web.do_bulk_set_category({"ids": [], "category": ["娯楽"]})
+        self.assertIn("1件以上選択してください", empty)
 
 
 if __name__ == "__main__":

@@ -60,6 +60,7 @@ main{max-width:1100px;margin:20px auto;padding:0 16px}
 .card{background:#fff;border-radius:8px;padding:16px 20px;margin-bottom:16px;box-shadow:0 1px 3px #0001}
 table{border-collapse:collapse;width:100%}th,td{padding:6px 10px;border-bottom:1px solid #eee;text-align:left;font-size:14px}
 th{background:#fafafa}td.n,th.n{text-align:right;font-variant-numeric:tabular-nums}
+#transaction-rows tr:target{background:#fff3cd}
 .pos{color:#1a7f37}.neg{color:#c0392b}
 input,select,button{font:inherit;padding:5px 8px}button{cursor:pointer}
 form.inline{display:inline}.filters{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px}
@@ -636,9 +637,9 @@ def dashboard(q):
         else f"{selected_year}年 月別収支" if view == "month"
         else f"{selected_month} 日別収支"
     )
-    body = f"""<div class="card">{period_heading(heading, period_url)}{control}{bar_chart(rows)}
+    body = f"""{breakdown}
+<div class="card">{period_heading(heading, period_url)}{control}{bar_chart(rows)}
 <table><tr><th>{table_label}</th><th class="n">収入</th><th class="n">支出</th><th class="n">差引</th><th>明細</th></tr>{trs}</table></div>
-{breakdown}
 {asset_section}
 <div class="card" id="dashboard-category-breakdown">{period_heading(category_table_title, period_url)}{category_back}
 <table>{crow or "<tr><td>データなし</td></tr>"}</table></div>
@@ -953,7 +954,7 @@ def _period_controls(con, q, year, month, day):
     return "".join(parts)
 
 
-def transactions(q, msg=""):
+def transactions(q, msg="", err=False):
     con = connect(CFG["db"])
     g = lambda k: q.get(k, [""])[0]
     show_balance = bool(g("account"))
@@ -986,6 +987,21 @@ def transactions(q, msg=""):
     except (TypeError, ValueError):
         page_number = 1
     page_count = max(1, (count + page_size - 1) // page_size)
+    try:
+        focus_id = int(g("transaction_id"))
+    except (TypeError, ValueError):
+        focus_id = None
+    if focus_id is not None:
+        target = con.execute(
+            "SELECT id,date " + sql + " AND id=?", args + [focus_id]
+        ).fetchone()
+        if target:
+            before = con.execute(
+                "SELECT COUNT(*) " + sql +
+                " AND (date>? OR (date=? AND id>?))",
+                args + [target["date"], target["date"], focus_id],
+            ).fetchone()[0]
+            page_number = before // page_size + 1
     page_number = min(page_number, page_count)
     offset = (page_number - 1) * page_size
     rows = con.execute(
@@ -996,12 +1012,17 @@ def transactions(q, msg=""):
     orphans = [r[0] for r in con.execute("SELECT DISTINCT category FROM transactions")
                if r[0] and r[0] not in CATS]
     catall = list(CATS) + sorted(orphans)
+    bulk_category_options = '<option value="">カテゴリを選択</option>' + "".join(
+        f'<option value="{h(c)}">{h(category_label(c))}</option>' for c in catall
+    )
     sel = lambda cur, vals, name: f'<select name="{name}"><option value="">{name_jp[name]}: すべて</option>' + "".join(
         f'<option value="{h(v)}"{" selected" if v == cur else ""}>'
         f'{h(category_label(v) if name == "category" else v)}</option>' for v in vals) + "</select>"
     name_jp = {"account": "口座", "category": "カテゴリ"}
     back = h(urlencode({k: v[0] for k, v in q.items()}))
-    page_params = {k: v[0] for k, v in q.items() if k != "page"}
+    page_params = {
+        k: v[0] for k, v in q.items() if k not in ("page", "transaction_id")
+    }
 
     def page_link(target, text, next_page=False):
         params = {**page_params, "page": str(target)}
@@ -1046,7 +1067,11 @@ def transactions(q, msg=""):
         balance_cell = (
             f'<td class="n {cls(r["balance"])}">{balance_display}</td>' if show_balance else ""
         )
-        trs += (f'<tr><td>{r["date"]}</td><td>{h(r["account"])}</td><td>{h(r["description"])}</td>'
+        select_cell = (
+            f'<td><input type="checkbox" name="ids" value="{r["id"]}" '
+            f'form="bulk-category-form"></td>'
+        )
+        trs += (f'<tr id="transaction-{r["id"]}">{select_cell}<td>{r["date"]}</td><td>{h(r["account"])}</td><td>{h(r["description"])}</td>'
                 f'<td class="n {cls(r["amount"])}">{yen(r["amount"])}</td>'
                 f'{balance_cell}'
                 f'<td>'
@@ -1065,9 +1090,14 @@ def transactions(q, msg=""):
     body = f"""<div class="card"><form class="filters" method="get">
 {_period_controls(con, q, year, month, day)}{sel(g('account'), accts, 'account')}{sel(g('category'), [EMPTY_CATEGORY] + catall, 'category')}
 <input name="q" placeholder="摘要を検索" value="{h(g('q'))}"><button>絞り込み</button> <a href="/transactions">クリア</a></form>
+<form id="bulk-category-form" method="post" action="/transactions/bulk-category" class="filters">
+<input type="hidden" name="back" value="{back}">
+<label>選択した明細のカテゴリ <select name="category">{bulk_category_options}</select></label>
+<button type="submit">選択した明細を一括変更</button>
+</form>
 <p>{count}件 / 合計 <b class="{cls(total)}">{yen(total)}</b> 円（500件ずつ表示）</p>
 <p style="font-size:13px;color:#666">「検索」で同口座・同摘要の明細を全期間から開き、金額に応じて収支区分も選択します。給与・賞与などは検索画面で「毎月の日」に幅を付けてルール登録できます。</p>
-<table><thead><tr><th>日付</th><th>口座</th><th>摘要</th><th class="n">金額</th>{balance_header}<th>カテゴリ</th></tr></thead><tbody id="transaction-rows">{trs}</tbody></table>
+<table><thead><tr><th>選択</th><th>日付</th><th>口座</th><th>摘要</th><th class="n">金額</th>{balance_header}<th>カテゴリ</th></tr></thead><tbody id="transaction-rows">{trs}</tbody></table>
 <div id="transaction-pagination">{pagination}</div>
 <span id="transaction-scroll-status" role="status" aria-live="polite"></span></div>
 <script>
@@ -1143,7 +1173,7 @@ window.addEventListener("scroll", () => {{
   }}
 }});
 </script>"""
-    return page("明細", body, msg)
+    return page("明細", body, msg, err)
 
 
 _DUPLICATE_DESCRIPTION_DASHES = str.maketrans({
@@ -2106,8 +2136,10 @@ def search_page(q, msg="", err=False):
 
     trs = ""
     for r in rows:
+        transaction_query = urlencode({"day": r["date"], "transaction_id": r["id"]})
         trs += (
-            f'<tr><td>{r["date"]}</td><td>{h(r["account"])}</td><td>{h(r["description"])}</td>'
+            f'<tr><td><a href="/transactions?{h(transaction_query)}#transaction-{r["id"]}">'
+            f'{h(r["date"])}</a></td><td>{h(r["account"])}</td><td>{h(r["description"])}</td>'
             f'<td class="n {cls(r["amount"])}">{yen(r["amount"])}</td>'
             f'<td>{h(category_label(r["category"] or ""))}</td></tr>'
         )
@@ -2367,6 +2399,44 @@ def set_category(f):
     if updated:
         remember_category(cat)
     return updated
+
+
+def do_bulk_set_category(fields):
+    cat = _one_field(fields, "category")
+    q = parse_qs(_one_field(fields, "back"))
+    selected = fields.get("ids", [])
+    if not isinstance(selected, list):
+        selected = [selected]
+    try:
+        tx_ids = sorted({int(value) for value in selected})
+    except (TypeError, ValueError):
+        return transactions(q, "選択された明細が不正です", True)
+    if not tx_ids:
+        return transactions(q, "変更する明細を1件以上選択してください", True)
+    if not cat:
+        return transactions(q, "カテゴリを選んでください", True)
+
+    con = connect(CFG["db"])
+    try:
+        placeholders = ",".join("?" for _ in tx_ids)
+        rows = con.execute(
+            f"SELECT id FROM transactions WHERE id IN ({placeholders})", tx_ids
+        ).fetchall()
+        if len(rows) == len(tx_ids):
+            con.execute(
+                f"UPDATE transactions SET category=? WHERE id IN ({placeholders})",
+                [cat] + tx_ids,
+            )
+            con.commit()
+            updated = True
+        else:
+            updated = False
+    finally:
+        con.close()
+    if not updated:
+        return transactions(q, "選択された明細が見つかりません", True)
+    remember_category(cat)
+    return transactions(q, f"{len(tx_ids)}件のカテゴリを「{cat}」に変更しました")
 
 
 def delete_transactions(tx_ids):
@@ -2817,6 +2887,8 @@ class H(BaseHTTPRequestHandler):
             elif self.path == "/accounts/asset-toggle":
                 f = {k: v[0] for k, v in parse_qs(body.decode()).items()}
                 self._send(do_toggle_asset_inclusion(f))
+            elif self.path == "/transactions/bulk-category":
+                self._send(do_bulk_set_category(parse_qs(body.decode())))
             elif self.path == "/category":
                 f = {k: v[0] for k, v in parse_qs(body.decode()).items()}
                 updated = set_category(f)

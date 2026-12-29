@@ -78,6 +78,19 @@ class TransactionPeriodTest(unittest.TestCase):
             html,
         )
 
+    def test_search_date_links_to_transaction_anchor(self):
+        html = web.search_page({"q": ["test"]})
+        self.assertIn(
+            'href="/transactions?day=2024-01-15&amp;transaction_id=502#transaction-502"',
+            html,
+        )
+
+    def test_transaction_focus_opens_page_containing_target(self):
+        html = web.transactions({"day": ["2024-01-15"], "transaction_id": ["2"]})
+        self.assertIn('id="transaction-2"', html)
+        self.assertIn("2 / 2ページ", html)
+        self.assertNotIn('id="transaction-502"', html)
+
 
 if __name__ == "__main__":
     unittest.main()
