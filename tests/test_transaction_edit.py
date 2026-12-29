@@ -80,7 +80,7 @@ class TransactionEditTest(unittest.TestCase):
         self.assertIn("取込日時:", form)
         self.assertNotIn('name="balance"', form)
 
-    def test_transactions_list_shows_recorded_balance(self):
+    def test_transactions_list_shows_recorded_and_calculated_balance(self):
         con = connect(self.db_path)
         tx = Tx(date(2024, 2, 1), "残高あり摘要", -500, 12000)
         insert_many(con, "ろうきん", [tx], lambda *_: "食費", "bank.csv")
@@ -89,12 +89,38 @@ class TransactionEditTest(unittest.TestCase):
         html = web.transactions({"account": ["ろうきん"]})
         self.assertIn('<th class="n">残高</th>', html)
         self.assertIn('<td class="n pos">12,000</td>', html)
-        self.assertIn(">なし</td>", html)
+        self.assertIn(
+            '<td class="n calculated-balance" title="累積計算（取引金額から算出）">12,500</td>',
+            html,
+        )
+        self.assertNotIn(">なし</td>", html)
 
         all_accounts = web.transactions({})
         self.assertNotIn('<th class="n">残高</th>', all_accounts)
         self.assertNotIn('<td class="n pos">12,000</td>', all_accounts)
+        self.assertNotIn('<td class="n calculated-balance"', all_accounts)
         self.assertNotIn(">なし</td>", all_accounts)
+
+    def test_transactions_list_calculates_balances_in_date_order(self):
+        con = connect(self.db_path)
+        insert_many(
+            con,
+            "DREAMe-W",
+            [
+                Tx(date(2024, 3, 3), "3日目", -500),
+                Tx(date(2024, 3, 1), "1日目", -1000),
+                Tx(date(2024, 3, 2), "2日目", 200),
+            ],
+            lambda *_: "食費",
+        )
+        con.close()
+
+        html = web.transactions({"account": ["DREAMe-W"]})
+        for balance in ("-1,000", "-800", "-1,300"):
+            self.assertIn(
+                f'<td class="n calculated-balance" title="累積計算（取引金額から算出）">{balance}</td>',
+                html,
+            )
 
     def test_deleting_imported_transaction_keeps_reimport_tombstone(self):
         self.assertTrue(web.delete_transaction(self.tx_id))
@@ -437,6 +463,126 @@ class TransactionEditTest(unittest.TestCase):
         con.close()
         self.assertEqual(transaction_count, 5)
         self.assertEqual(ignored_count, 1)
+
+    def test_manual_transaction_form_and_save(self):
+        form = web.manual_transaction_page()
+        self.assertIn('action="/transaction/new"', form)
+        for name in ("date", "account", "description", "amount", "balance", "category"):
+            self.assertIn(f'name="{name}"', form)
+        self.assertNotIn('name="direction"', form)
+        self.assertIn('href="/transaction/new"', web.transactions({}))
+        self.assertIn('<option value="" selected>自動分類（ルール・未分類）</option>', form)
+        self.assertIn("金額（入金=+ / 出金=-）", form)
+
+        fields = {
+            "date": ["2024-02-03"],
+            "account": ["現金"],
+            "description": ["手動登録"],
+            "amount": ["-500"],
+            "balance": ["12000"],
+            "category": ["食費"],
+        }
+        result = web.do_manual_transaction(fields)
+        self.assertIn("明細を登録しました", result)
+        self.assertIn("手動登録", result)
+
+        con = connect(self.db_path)
+        row = con.execute(
+            "SELECT * FROM transactions WHERE description=?", ("手動登録",)
+        ).fetchone()
+        con.close()
+        self.assertIsNotNone(row)
+        self.assertEqual(
+            (row["account"], row["date"], row["amount"], row["balance"],
+             row["category"], row["source"]),
+            ("現金", "2024-02-03", -500, 12000, "食費", "手動登録"),
+        )
+        self.assertTrue(row["uid"])
+
+    def test_manual_transaction_rejects_duplicate_and_invalid_input(self):
+        fields = {
+            "date": ["2024-02-03"],
+            "account": ["現金"],
+            "description": ["手動登録"],
+            "amount": ["-500"],
+            "balance": [""],
+            "category": ["食費"],
+        }
+        web.do_manual_transaction(fields)
+        duplicate = web.do_manual_transaction(fields)
+        self.assertIn("すでに登録されている", duplicate)
+
+        invalid_fields = dict(fields)
+        invalid_fields["date"] = ["not-a-date"]
+        invalid = web.do_manual_transaction(invalid_fields)
+        self.assertIn("日付・金額・残高", invalid)
+
+        con = connect(self.db_path)
+        count = con.execute("SELECT COUNT(*) FROM transactions").fetchone()[0]
+        con.close()
+        self.assertEqual(count, 2)
+
+    def test_manual_transaction_applies_rules_when_category_is_empty(self):
+        rules_path = Path(self.tmp.name) / "manual-rules.toml"
+        rules_path.write_text(
+            """[[rule]]
+keyword = "年会費"
+category = "会員費"
+account = "DREAMe-W"
+direction = "expense"
+""",
+            encoding="utf-8",
+        )
+        old_rules = web.CFG["rules"]
+        web.CFG["rules"] = str(rules_path)
+        try:
+            result = web.do_manual_transaction({
+                "date": ["2024-03-01"],
+                "account": ["DREAMe-W"],
+                "description": ["年会費"],
+                "amount": ["-1000"],
+                "balance": [""],
+            })
+            con = connect(self.db_path)
+            row = con.execute(
+                "SELECT category,amount FROM transactions WHERE description=?", ("年会費",)
+            ).fetchone()
+            con.close()
+        finally:
+            web.CFG["rules"] = old_rules
+        self.assertIn("明細を登録しました", result)
+        self.assertEqual((row["category"], row["amount"]), ("会員費", -1000))
+
+    def test_manual_transaction_applies_income_rule_for_positive_amount(self):
+        rules_path = Path(self.tmp.name) / "manual-income-rules.toml"
+        rules_path.write_text(
+            """[[rule]]
+keyword = "給与"
+category = "給与"
+account = "DREAMe-W"
+direction = "income"
+""",
+            encoding="utf-8",
+        )
+        old_rules = web.CFG["rules"]
+        web.CFG["rules"] = str(rules_path)
+        try:
+            result = web.do_manual_transaction({
+                "date": ["2024-03-02"],
+                "account": ["DREAMe-W"],
+                "description": ["給与"],
+                "amount": ["200000"],
+                "balance": [""],
+            })
+            con = connect(self.db_path)
+            row = con.execute(
+                "SELECT category,amount FROM transactions WHERE description=?", ("給与",)
+            ).fetchone()
+            con.close()
+        finally:
+            web.CFG["rules"] = old_rules
+        self.assertIn("明細を登録しました", result)
+        self.assertEqual((row["category"], row["amount"]), ("給与", 200000))
 
 
 if __name__ == "__main__":

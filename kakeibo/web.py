@@ -61,7 +61,7 @@ main{max-width:1100px;margin:20px auto;padding:0 16px}
 table{border-collapse:collapse;width:100%}th,td{padding:6px 10px;border-bottom:1px solid #eee;text-align:left;font-size:14px}
 th{background:#fafafa}td.n,th.n{text-align:right;font-variant-numeric:tabular-nums}
 #transaction-rows tr:target{background:#fff3cd}
-.pos{color:#1a7f37}.neg{color:#c0392b}
+.pos{color:#1a7f37}.neg{color:#c0392b}.calculated-balance{color:#777}
 input,select,button{font:inherit;padding:5px 8px}button{cursor:pointer}
 form.inline{display:inline}.filters{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px}
 .msg{background:#e8f5e9;border:1px solid #a5d6a7;padding:8px 12px;border-radius:6px;margin-bottom:12px;white-space:pre-line}
@@ -295,7 +295,7 @@ def page(title, body, msg="", err=False):
     m = f'<div class="msg{" err" if err else ""}">{h(msg)}</div>' if msg else ""
     return f"""<!doctype html><html lang="ja"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>{h(title)} - 家計簿</title><style>{CSS}</style>
-<header><b>家計簿</b><a href="/">ダッシュボード</a><a href="/transactions">明細</a><a href="/accounts">口座</a><a href="/duplicates">重複候補</a><a href="/search">検索</a><a href="/large">大型収支</a><a href="/categories">カテゴリ</a><a href="/rules">ルール</a><a href="/import">取り込み</a></header>
+<header><b>家計簿</b><a href="/">ダッシュボード</a><a href="/transactions">明細</a><a href="/transaction/new">手動登録</a><a href="/accounts">口座</a><a href="/duplicates">重複候補</a><a href="/search">検索</a><a href="/large">大型収支</a><a href="/categories">カテゴリ</a><a href="/rules">ルール</a><a href="/import">取り込み</a></header>
 <main>{m}{body}</main><div id="pie-tooltip" class="pie-tooltip"></div>
 <script>
 const pieTooltip=document.getElementById("pie-tooltip");
@@ -394,6 +394,41 @@ def account_balance(rows):
         if row["balance"] is not None:
             return row["balance"], row
     return sum(r["amount"] for r in rows), None
+
+
+def running_balances(rows):
+    """残高未記録の明細について、日付順の取引後残高をIDごとに計算する。
+
+    記録済み残高を基準にし、記録がない口座は0円を開始残高とする。
+    """
+    if not rows:
+        return {}
+    first_recorded = next(
+        (i for i, row in enumerate(rows) if row["balance"] is not None), None
+    )
+    calculated = {}
+    if first_recorded is None:
+        balance = 0
+        for row in rows:
+            balance += row["amount"]
+            calculated[row["id"]] = balance
+        return calculated
+
+    # 最初の記録済み残高より前の行は、後ろから逆算する
+    balance = rows[first_recorded]["balance"]
+    for i in range(first_recorded - 1, -1, -1):
+        balance -= rows[i + 1]["amount"]
+        calculated[rows[i]["id"]] = balance
+
+    # 記録済み残高以降は、記録済み残高を基準に累積する
+    balance = rows[first_recorded]["balance"]
+    for row in rows[first_recorded + 1:]:
+        if row["balance"] is not None:
+            balance = row["balance"]
+        else:
+            balance += row["amount"]
+            calculated[row["id"]] = balance
+    return calculated
 
 
 def asset_trend(con, view, selected_year, selected_month=""):
@@ -1116,6 +1151,14 @@ def transactions(q, msg="", err=False):
         "SELECT * " + sql + " ORDER BY date DESC, id DESC LIMIT ? OFFSET ?",
         args + [page_size, offset],
     ).fetchall()
+    calculated_balances = {}
+    if show_balance and rows:
+        account_rows = con.execute(
+            "SELECT id,amount,balance FROM transactions "
+            "WHERE account=? ORDER BY date,id",
+            (g("account"),),
+        ).fetchall()
+        calculated_balances = running_balances(account_rows)
     accts = [r[0] for r in con.execute("SELECT DISTINCT account FROM transactions")]
     orphans = sorted(
         r[0] for r in con.execute("SELECT DISTINCT category FROM transactions")
@@ -1189,9 +1232,22 @@ def transactions(q, msg="", err=False):
             if r["balance"] is not None
             else "この明細を削除しますか？残高なしのため摘要が変わると再取り込みされる可能性があります。"
         )
-        balance_display = yen(r["balance"]) if r["balance"] is not None else "なし"
+        calculated_balance = calculated_balances.get(r["id"])
+        if r["balance"] is not None:
+            balance_display = yen(r["balance"])
+            balance_class = cls(r["balance"])
+            balance_title = ""
+        elif calculated_balance is not None:
+            balance_display = yen(calculated_balance)
+            balance_class = "calculated-balance"
+            balance_title = ' title="累積計算（取引金額から算出）"'
+        else:
+            balance_display = "なし"
+            balance_class = ""
+            balance_title = ""
         balance_cell = (
-            f'<td class="n {cls(r["balance"])}">{balance_display}</td>' if show_balance else ""
+            f'<td class="n {balance_class}"{balance_title}>{balance_display}</td>'
+            if show_balance else ""
         )
         select_cell = (
             f'<td><input type="checkbox" name="ids" value="{r["id"]}" '
@@ -1544,6 +1600,79 @@ def do_edit_transaction(fields):
     if not updated:
         return page("取引編集", "", "取引が見つかりません", True)
     return transaction_edit_page(tx_id, "保存しました")
+
+
+def manual_transaction_page(fields=None, msg="", err=False):
+    fields = fields or {}
+
+    def value(name, default=""):
+        return _one_field(fields, name) if name in fields else default
+
+    con = connect(CFG["db"])
+    try:
+        accounts = [r[0] for r in con.execute(
+            "SELECT DISTINCT account FROM transactions ORDER BY 1"
+        ).fetchall()]
+        orphans = [r[0] for r in con.execute(
+            "SELECT DISTINCT category FROM transactions"
+        ).fetchall() if r[0] and r[0] not in CATS]
+    finally:
+        con.close()
+    options = category_select_options(
+        value("category"),
+        include_empty=True,
+        empty_label="自動分類（ルール・未分類）",
+        orphans=orphans,
+    )
+    account_options = "".join(f'<option value="{h(a)}"></option>' for a in accounts)
+    body = f"""<div class="card"><h3>明細を手動登録</h3>
+<form method="post" action="/transaction/new">
+<p><label>日付 <input type="date" name="date" value="{h(value('date', date.today().isoformat()))}" required></label></p>
+<p><label>口座 <input name="account" value="{h(value('account'))}" list="manual-account-options" required></label>
+<datalist id="manual-account-options">{account_options}</datalist></p>
+<p><label>摘要 <input name="description" value="{h(value('description'))}"></label></p>
+<p><label>金額（入金=+ / 出金=-） <input type="number" name="amount" value="{h(value('amount'))}" required> 円</label></p>
+<p><label>取引後残高（任意） <input type="number" name="balance" value="{h(value('balance'))}"> 円</label></p>
+<p><label>カテゴリ <select name="category">{options}</select></label></p>
+<p><button>登録</button> <a href="/transactions">キャンセル</a></p>
+</form>
+<p style="color:#666;font-size:13px">カテゴリを「自動分類（ルール・未分類）」にすると、金額の符号と既存の分類ルールを適用します。同じ内容の明細は重複登録されません。</p></div>"""
+    return page("明細を手動登録", body, msg, err)
+
+
+def do_manual_transaction(fields):
+    tx_date_text = _one_field(fields, "date")
+    account = _one_field(fields, "account").strip()
+    amount_text = _one_field(fields, "amount").replace(",", "")
+    balance_text = _one_field(fields, "balance").replace(",", "")
+    try:
+        tx_date = date.fromisoformat(tx_date_text)
+        amount = int(amount_text)
+        balance = int(balance_text) if balance_text else None
+    except (TypeError, ValueError):
+        return manual_transaction_page(fields, "日付・金額・残高を正しく入力してください", True)
+    if not account:
+        return manual_transaction_page(fields, "口座を入力してください", True)
+
+    description = _one_field(fields, "description").strip()
+    category = _one_field(fields, "category").strip()
+    if category:
+        categorize = lambda *_: category
+    else:
+        categorize = make_categorizer(load_rules(CFG["rules"]))
+    tx = Tx(tx_date, description, amount, balance)
+    con = connect(CFG["db"])
+    try:
+        added, _ = insert_many(con, account, [tx], categorize, "手動登録")
+    finally:
+        con.close()
+    if not added:
+        return manual_transaction_page(
+            fields, "同じ明細はすでに登録されているため、登録しませんでした", True
+        )
+    if category:
+        remember_category(category)
+    return transactions({"day": [tx_date.isoformat()]}, "明細を登録しました")
 
 
 def import_form(msg="", err=False):
@@ -2980,6 +3109,8 @@ class H(BaseHTTPRequestHandler):
             elif u.path == "/transactions": self._send(transactions(q))
             elif u.path == "/accounts": self._send(accounts_page())
             elif u.path == "/duplicates": self._send(duplicates_page())
+            elif u.path == "/transaction/new":
+                self._send(manual_transaction_page())
             elif u.path == "/transaction/edit":
                 self._send(transaction_edit_page(q.get("id", [""])[0]))
             elif u.path == "/search": self._send(search_page(q))
@@ -3025,6 +3156,8 @@ class H(BaseHTTPRequestHandler):
                     self._redirect("/transactions?" + f.get("back", ""))
                 else:
                     self._send(page("明細", "", "取引が見つかりません", True), 404)
+            elif self.path == "/transaction/new":
+                self._send(do_manual_transaction(parse_qs(body.decode())))
             elif self.path == "/transaction/edit":
                 f = {k: v[0] for k, v in parse_qs(body.decode()).items()}
                 self._send(do_edit_transaction(f))
