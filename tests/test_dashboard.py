@@ -315,7 +315,33 @@ class DashboardTest(unittest.TestCase):
         self.assertIn("category=%E9%A3%9F%E8%B2%BB", html)
         self.assertNotIn("category=%E6%9C%AA%E5%88%86%E9%A1%9E", html)
 
+    def test_search_preserves_apply_category_across_re_search(self):
+        """明細の検索リンクのカテゴリが、再検索しても適用先として残る。"""
+        con = connect(self.db_path)
+        con.execute(
+            "INSERT INTO transactions(uid,account,date,description,amount,category) "
+            "VALUES(?,?,?,?,?,?)",
+            ("preserve-cat", "A銀行", "2024-01-10", "コンビニ", -500, "食費"),
+        )
+        con.commit()
+        con.close()
+        web.LAST_CATEGORY = ""
+        # 明細から来た想定: category=食費 がクエリに付く
+        html = web.search_page({
+            "account": ["A銀行"], "q": ["コンビニ"], "category": ["食費"],
+        })
+        self.assertRegex(html, r'<option value="食費"[^>]*selected')
+        self.assertIn('<input type="hidden" name="category" value="食費">', html)
+        self.assertEqual(web.LAST_CATEGORY, "食費")
+        # 再検索相当: クエリに category が無くても LAST_CATEGORY と hidden で維持
+        html = web.search_page({
+            "account": ["A銀行"], "q": ["コンビニ"],
+        })
+        self.assertRegex(html, r'<option value="食費"[^>]*selected')
+        self.assertIn('<input type="hidden" name="category" value="食費">', html)
+
     def test_search_page_has_category_filter_field(self):
+
         html = web.search_page({"account": ["A銀行"], "q": ["コンビニ"]})
         self.assertIn('name="filter_category"', html)
         self.assertIn('name="category"', html)  # 適用・ルール用カテゴリは残す

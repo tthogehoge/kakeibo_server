@@ -1883,13 +1883,17 @@ def search_page(q, msg="", err=False):
     catall = list(CATS) + sorted(orphans)
     con.close()
 
-    # 保持中のカテゴリ（通常は編集元）> 編集元カテゴリ > 直近選択
+    # 保持中のカテゴリ（クエリ）> 編集元カテゴリ > 直近選択
     selected_cat = _gq("category") or edit_rule_category or LAST_CATEGORY
+    # 明細の「検索」や再検索で渡った適用先カテゴリを直近として覚える
+    if _gq("category"):
+        remember_category(_gq("category"))
     selected_direction = filt["direction"]
     edit_query = f'<input type="hidden" name="edit" value="{h(edit_index)}">' if edit_index else ""
+    # 再検索（GET）でも適用先カテゴリを落とさない
     edit_category_query = (
         f'<input type="hidden" name="category" value="{h(selected_cat)}">'
-        if edit_index and selected_cat else ""
+        if selected_cat else ""
     )
     acct_opts = '<option value="">口座: すべて</option>' + "".join(
         f'<option value="{h(a)}"{" selected" if a == filt["account"] else ""}>{h(a)}</option>' for a in accts
