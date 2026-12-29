@@ -1,10 +1,11 @@
 """SQLite保存。重複は(口座,日付,金額,摘要,同一内出現番号)のハッシュで排除。"""
 from __future__ import annotations
-import hashlib, os, sqlite3
+import hashlib, sqlite3
 from collections import Counter
 from datetime import date
 from pathlib import Path
 from .parse import Tx
+from .paths import resolve_path
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS transactions(
@@ -58,10 +59,9 @@ CREATE TABLE IF NOT EXISTS account_settings(
 
 def resolve_db_path(path: str | Path = "kakeibo.db") -> Path:
     """Expand a database path and create its parent directory."""
-    path = os.path.expandvars(str(path))
-    if path == ":memory:":
+    if str(path) == ":memory:":
         return Path(":memory:")
-    resolved = Path(path).expanduser().resolve()
+    resolved = resolve_path(path).resolve()
     resolved.parent.mkdir(parents=True, exist_ok=True)
     return resolved
 

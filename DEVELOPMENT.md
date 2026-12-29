@@ -8,7 +8,7 @@
 
 ## 開発用Webサーバー
 
-既定では `kakeibo.db`、`categories.toml`、`rules.toml` を使用します。実データを誤って変更しないよう、開発時はDBとカテゴリ・ルール設定を別の場所に用意してください。
+既定では `kakeibo.db`、`categories.toml`、`rules.toml` を使用します。`--db` / `--categories` / `--rules` や `KAKEIBO_DB` / `KAKEIBO_CATEGORIES` / `KAKEIBO_RULES` で、これらを任意のフォルダに置けます。実データを誤って変更しないよう、開発時はDBとカテゴリ・ルール設定を別の場所に用意してください。
 
 ```sh
 cp categories.toml /tmp/kakeibo-dev-categories.toml

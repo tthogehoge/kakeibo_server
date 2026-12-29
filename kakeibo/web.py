@@ -20,8 +20,8 @@ from .categorize import (
 CFG = {
     "db": os.environ.get("KAKEIBO_DB", "kakeibo.db"),
     "profiles": "profiles",
-    "rules": "rules.toml",
-    "categories": "categories.toml",
+    "rules": os.environ.get("KAKEIBO_RULES", "rules.toml"),
+    "categories": os.environ.get("KAKEIBO_CATEGORIES", "categories.toml"),
 }
 _CATS = load_categories(CFG["categories"])
 CATS = _CATS["all"]
@@ -3202,8 +3202,8 @@ def serve(host="127.0.0.1", port=8000):
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--db", default=CFG["db"]); ap.add_argument("--profiles", default="profiles")
-    ap.add_argument("--rules", default="rules.toml")
-    ap.add_argument("--categories", default="categories.toml", help="category list file")
+    ap.add_argument("--rules", default=CFG["rules"])
+    ap.add_argument("--categories", default=CFG["categories"], help="category list file")
     ap.add_argument("--host", default="127.0.0.1", help="bind address (default: 127.0.0.1, use 0.0.0.0 for LAN)")
     ap.add_argument("--port", type=int, default=8000)
     a = ap.parse_args()

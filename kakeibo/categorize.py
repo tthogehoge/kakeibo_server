@@ -13,6 +13,7 @@ import tomllib, unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 from .parse import Tx
+from .paths import resolve_path
 
 
 @dataclass(frozen=True)
@@ -68,9 +69,10 @@ def _normalize_amount_range(amount_min, amount_max):
 
 
 def load_rules(path="rules.toml") -> list[Rule]:
-    if not Path(path).exists():
+    p = resolve_path(path)
+    if not p.exists():
         return []
-    with open(path, "rb") as f:
+    with p.open("rb") as f:
         d = tomllib.load(f)
     out: list[Rule] = []
     for r in d.get("rule", []):
@@ -198,7 +200,7 @@ def add_rule(
     def esc(s: str) -> str:
         return s.replace("\\", "\\\\").replace('"', '\\"')
 
-    path = Path(path)
+    path = resolve_path(path, create_parent=True)
     existing = path.read_text(encoding="utf-8") if path.exists() else "# 分類ルール\n"
     if not existing.endswith("\n"):
         existing += "\n"
@@ -256,7 +258,7 @@ def save_rules(path: str | Path, rules: list[Rule]) -> None:
         if r.keyword_exact:
             lines.append("exact = true")
         lines.append("")
-    Path(path).write_text("\n".join(lines), encoding="utf-8")
+    resolve_path(path, create_parent=True).write_text("\n".join(lines), encoding="utf-8")
 
 
 
@@ -283,7 +285,7 @@ def load_categories(path="categories.toml") -> dict:
     # 既存 categories.toml にキーが無い場合は空（後方互換）。新規時のみデフォルト名を入れる。
     large_income, large_expense = [], []
     subcategories = {k: {} for k in KIND_ORDER}
-    p = Path(path)
+    p = resolve_path(path)
     if p.exists():
         with open(p, "rb") as f:
             d = tomllib.load(f)
@@ -380,7 +382,7 @@ def save_categories(path, expense, income, neutral, subcategories=None,
     li = list(large_income) if large_income is not None else list(DEFAULT_LARGE_INCOME)
     le = list(large_expense) if large_expense is not None else list(DEFAULT_LARGE_EXPENSE)
     # 既存ファイルに large_* が無い呼び出しでは、ファイル上の値を維持する
-    existing = Path(path)
+    existing = resolve_path(path)
     if existing.exists() and (large_income is None or large_expense is None):
         try:
             with open(existing, "rb") as f:
@@ -413,4 +415,4 @@ def save_categories(path, expense, income, neutral, subcategories=None,
         parts.extend(["", f"[subcategories.{kind}]"])
         for parent, children in parents.items():
             parts.append(f"{esc(parent)} = {fmt(children)}")
-    Path(path).write_text("\n".join(parts), encoding="utf-8")
+    resolve_path(path, create_parent=True).write_text("\n".join(parts), encoding="utf-8")
