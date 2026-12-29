@@ -82,6 +82,28 @@ def yen(n): return f"{n:,}"
 def cls(n): return "pos" if n is not None and n > 0 else "neg" if n is not None and n < 0 else ""
 
 
+def format_note(note: str) -> str:
+    """スナップショットの備考をHTML表示用に整形する。
+
+    JSONオブジェクト（CSV取込）の場合はラベル:値のリストを表示。
+    プレーンテキスト（手動登録）の場合はそのまま表示。
+    """
+    if not note:
+        return ""
+    import json
+    try:
+        obj = json.loads(note)
+        if isinstance(obj, dict) and obj:
+            items = "".join(
+                f'<div><span style="color:#666">{h(k)}:</span> {h(str(v))}</div>'
+                for k, v in obj.items()
+            )
+            return f'<div style="font-size:12px;line-height:1.6">{items}</div>'
+    except (json.JSONDecodeError, TypeError):
+        pass
+    return h(note)
+
+
 def category_label(category):
     if category == EMPTY_CATEGORY:
         return "空"
@@ -194,12 +216,23 @@ def account_balance(rows):
 
 
 def asset_trend(con, view, selected_year, selected_month=""):
-    """口座残高を優先し、残高未登録の口座は取引累計で資産推移を計算する。"""
+    """口座残高を優先し、残高未登録の口座は取引累計で資産推移を計算する。
+
+    明細の残高列と手動登録の残高スナップショットの両方を考慮する。
+    account_settings で include_in_assets=0 に設定された口座は除外する。
+    """
+    from .db import latest_balance_as_of, get_excluded_asset_accounts
+
     txs = con.execute(
         "SELECT account,date,amount,balance FROM transactions ORDER BY date,id"
     ).fetchall()
-    if not txs:
+    snapshots = con.execute(
+        "SELECT DISTINCT account FROM account_balance_snapshots"
+    ).fetchall()
+    if not txs and not snapshots:
         return []
+
+    excluded_accounts = get_excluded_asset_accounts(con)
 
     if view == "day":
         year_number, month_number = map(int, selected_month.split("-"))
@@ -210,9 +243,22 @@ def asset_trend(con, view, selected_year, selected_month=""):
     elif view == "month":
         labels = [f"{selected_year}-{month:02d}" for month in range(1, 13)]
     else:
-        labels = sorted({r["date"][:4] for r in txs})
+        years = {r["date"][:4] for r in txs}
+        snap_years = con.execute(
+            "SELECT DISTINCT substr(date,1,4) FROM account_balance_snapshots"
+        ).fetchall()
+        years |= {r[0] for r in snap_years}
+        labels = sorted(years)
 
-    accounts = sorted({r["account"] for r in txs})
+    accounts = sorted(
+        ({r["account"] for r in txs} | {r["account"] for r in snapshots})
+        - excluded_accounts
+    )
+    # 各口座の取引を事前にグループ化
+    txs_by_account = {}
+    for r in txs:
+        txs_by_account.setdefault(r["account"], []).append(r)
+
     trend = []
     for label in labels:
         if len(label) == 7:
@@ -223,8 +269,13 @@ def asset_trend(con, view, selected_year, selected_month=""):
             end = f"{label}-12-31"
         asset = 0
         for account in accounts:
-            account_rows = [r for r in txs if r["account"] == account and r["date"] <= end]
-            asset += account_balance(account_rows)[0]
+            balance, source = latest_balance_as_of(con, account, end)
+            if balance is not None:
+                asset += balance
+            else:
+                # 残高記録がない口座は取引累計
+                account_rows = txs_by_account.get(account, [])
+                asset += sum(r["amount"] for r in account_rows if r["date"] <= end)
         trend.append({"label": label, "value": asset})
     return trend
 
@@ -450,6 +501,8 @@ def dashboard(q):
 
 
 def accounts_page(msg="", err=False):
+    from .db import latest_balance_as_of, list_balance_snapshots, get_account_settings, set_include_in_assets
+
     con = connect(CFG["db"])
     txs = con.execute(
         "SELECT account,date,amount,balance FROM transactions ORDER BY date,id"
@@ -457,33 +510,108 @@ def accounts_page(msg="", err=False):
     aliases = con.execute(
         "SELECT old_name,new_name FROM account_aliases ORDER BY old_name"
     ).fetchall()
-    con.close()
+    snapshots = list_balance_snapshots(con)
+    # 全口座名（取引あり + スナップショットあり）
+    all_accounts = sorted({r["account"] for r in txs} | {r["account"] for r in snapshots})
+
     by_account = {}
     for tx in txs:
         by_account.setdefault(tx["account"], []).append(tx)
+    snapshots_by_account = {}
+    for s in snapshots:
+        snapshots_by_account.setdefault(s["account"], []).append(s)
 
+    today = date.today().isoformat()
     total = 0
     trs = ""
-    for account, rows in sorted(by_account.items()):
-        balance, recorded = account_balance(rows)
-        total += balance
-        source = f'{recorded["date"]} の残高' if recorded else "取引の累計"
-        url = "/transactions?" + urlencode({"account": account})
-        trs += (f'<tr><td><a href="{h(url)}">{h(account)}</a></td>'
-                f'<td class="n {cls(balance)}">{yen(balance)}</td><td>{h(source)}</td>'
-                f'<td class="n">{len(rows)}</td><td>{h(rows[0]["date"])}</td>'
-                f'<td>{h(rows[-1]["date"])}</td>'
-                f'<td><form class="inline" method="post" action="/accounts/rename" onsubmit="return confirmMerge(this)">'
+    for account in all_accounts:
+        rows = by_account.get(account, [])
+        account_snaps = snapshots_by_account.get(account, [])
+        settings = get_account_settings(con, account)
+        include_in_assets = settings["include_in_assets"]
+        balance, source = latest_balance_as_of(con, account, today)
+        if balance is None:
+            # 残高記録がない口座は取引累計
+            balance = sum(r["amount"] for r in rows)
+            source_label = "取引の累計"
+        elif source == "snapshot":
+            # 最新のスナップショットを見つける
+            latest_snap = max(account_snaps, key=lambda s: (s["date"], s["id"]))
+            source_label = f'{latest_snap["date"]} の手動登録'
+        else:
+            tx_with_balance = next((r for r in reversed(rows) if r["balance"] is not None), None)
+            source_label = f'{tx_with_balance["date"]} の残高' if tx_with_balance else "残高"
+        if include_in_assets:
+            total += balance
+        url = "/transactions?" + urlencode({"account": account}) if rows else "#"
+        name_cell = f'<a href="{h(url)}">{h(account)}</a>' if rows else h(account)
+        tx_count = len(rows) if rows else "—"
+        first_date = rows[0]["date"] if rows else "—"
+        last_date = rows[-1]["date"] if rows else "—"
+        # 資産に含める/含めないの切り替え（チェックボックス）
+        asset_toggle = (
+            f'<form class="inline" method="post" action="/accounts/asset-toggle">'
+            f'<input type="hidden" name="account" value="{h(account)}">'
+            f'<label style="font-size:13px">'
+            f'<input type="checkbox" name="include" value="1"'
+            f'{" checked" if include_in_assets else ""}'
+            f' onchange="this.form.submit()"> 資産に含める</label></form>'
+        )
+        rename_form = ""
+        if rows:
+            rename_form = (
+                f'<form class="inline" method="post" action="/accounts/rename" onsubmit="return confirmMerge(this)">'
                 f'<input type="hidden" name="old" value="{h(account)}">'
                 f'<input name="new" value="{h(account)}" list="account-names" required> '
-                f'<button>変更</button></form></td></tr>')
+                f'<button>変更</button></form>'
+            )
+        excluded_badge = ' <span style="color:#c0392b;font-size:12px">（資産から除外）</span>' if not include_in_assets else ""
+        trs += (f'<tr><td>{name_cell}{excluded_badge}</td>'
+                f'<td class="n {cls(balance)}">{yen(balance)}</td><td>{h(source_label)}</td>'
+                f'<td class="n">{tx_count}</td><td>{h(first_date)}</td>'
+                f'<td>{h(last_date)}</td>'
+                f'<td>{asset_toggle} {rename_form}</td></tr>')
+    con.close()
+
+    # 残高スナップショット登録フォーム（データがなくても常に表示）
+    snapshot_form = f"""<div class="card"><h3>残高を手動登録（明細のない口座用）</h3>
+<p style="font-size:13px;color:#666">定期預金・証券口座など、入出金明細がない口座の残高を登録します。資産推移に反映されます。</p>
+<form method="post" action="/accounts/balance" class="filters">
+<input name="account" placeholder="口座名" list="account-names" required>
+<input type="date" name="date" required>
+<input type="number" name="balance" placeholder="残高（円）" required>
+<input name="note" placeholder="備考（任意）">
+<button type="submit">登録</button>
+</form></div>"""
+
+    # 既存のスナップショット一覧
+    snapshot_list = ""
+    if snapshots:
+        items = "".join(
+            f'<tr><td>{h(s["account"])}</td><td>{h(s["date"])}</td>'
+            f'<td class="n">{yen(s["balance"])}</td><td>{format_note(s["note"] or "")}</td>'
+            f'<td><form class="inline" method="post" action="/accounts/balance/delete" '
+            f'onsubmit="return confirm(\'この残高記録を削除しますか？\')">'
+            f'<input type="hidden" name="id" value="{s["id"]}"><button>削除</button></form></td></tr>'
+            for s in snapshots
+        )
+        snapshot_list = f"""<div class="card"><h3>手動登録された残高</h3>
+<table><tr><th>口座</th><th>日付</th><th class="n">残高</th><th>補足情報</th><th></th></tr>{items}</table></div>"""
+
     if not trs:
-        return page("口座", '<div class="card"><h3>口座一覧</h3><p>データがありません。</p></div>', msg, err)
+        body = '<div class="card"><h3>口座一覧</h3><p>データがありません。</p></div>'
+        body += snapshot_form
+        options = "".join(f'<option value="{h(a)}">' for a in all_accounts)
+        body += f"<datalist id=\"account-names\">{options}</datalist>"
+        return page("口座", body, msg, err)
+
     body = f"""<div class="card"><h3>口座一覧</h3>
-<p>{len(by_account)}口座 / 残高合計 <b class="{cls(total)}">{yen(total)}</b> 円</p>
-<div style="overflow-x:auto"><table><tr><th>口座</th><th class="n">残高</th><th>残高の根拠</th><th class="n">件数</th><th>最初の明細</th><th>最後の明細</th><th>名前の変更</th></tr>{trs}</table></div>
+<p>{len(all_accounts)}口座 / 残高合計 <b class="{cls(total)}">{yen(total)}</b> 円</p>
+<div style="overflow-x:auto"><table><tr><th>口座</th><th class="n">残高</th><th>残高の根拠</th><th class="n">件数</th><th>最初の明細</th><th>最後の明細</th><th>操作</th></tr>{trs}</table></div>
 <p style="font-size:13px;color:#666">他の口座と同じ名前にすると統合します。統合は元に戻せません。</p></div>"""
-    options = "".join(f'<option value="{h(a)}">' for a in sorted(by_account))
+    body += snapshot_form
+    body += snapshot_list
+    options = "".join(f'<option value="{h(a)}">' for a in all_accounts)
     body += f"""<datalist id="account-names">{options}</datalist>
 <script>
 function confirmMerge(form) {{
@@ -543,6 +671,73 @@ def do_unalias_account(fields):
         con.execute("DELETE FROM account_aliases WHERE old_name=?", (fields.get("old", ""),))
     con.close()
     return accounts_page("読み替えを解除しました")
+
+
+def do_add_balance_snapshot(fields):
+    """残高スナップショットを登録。"""
+    from .db import add_balance_snapshot
+    account = _one_field(fields, "account")
+    date_str = _one_field(fields, "date")
+    balance_str = _one_field(fields, "balance")
+    note = _one_field(fields, "note")
+    if not account:
+        return accounts_page("口座名を入力してください", True)
+    if not date_str:
+        return accounts_page("日付を入力してください", True)
+    try:
+        # 日付の妥当性チェック
+        date.fromisoformat(date_str)
+    except ValueError:
+        return accounts_page("日付の形式が不正です（YYYY-MM-DD）", True)
+    try:
+        balance = int(balance_str.replace(",", ""))
+    except ValueError:
+        return accounts_page("残高を数字で入力してください", True)
+    con = connect(CFG["db"])
+    try:
+        add_balance_snapshot(con, account, date_str, balance, note)
+    finally:
+        con.close()
+    return accounts_page(f"口座「{account}」の残高 {yen(balance)} 円を {date_str} 時点で登録しました")
+
+
+def do_delete_balance_snapshot(fields):
+    """残高スナップショットを削除。"""
+    from .db import delete_balance_snapshot
+    snapshot_id = _one_field(fields, "id")
+    try:
+        snapshot_id = int(snapshot_id)
+    except (TypeError, ValueError):
+        return accounts_page("削除対象が不正です", True)
+    con = connect(CFG["db"])
+    try:
+        deleted = delete_balance_snapshot(con, snapshot_id)
+    finally:
+        con.close()
+    if deleted:
+        return accounts_page("残高記録を削除しました")
+    return accounts_page("残高記録が見つかりません", True)
+
+
+def do_toggle_asset_inclusion(fields):
+    """口座の資産推移への含める/含めないを切り替える（チェックボックス）。
+
+    チェックボックスがチェックされている場合のみ include フィールドが送信される。
+    """
+    from .db import set_include_in_assets
+    account = _one_field(fields, "account")
+    # チェックボックスはチェック時のみ値が送信される
+    include = "include" in fields
+    if not account:
+        return accounts_page("口座名が指定されていません", True)
+    con = connect(CFG["db"])
+    try:
+        set_include_in_assets(con, account, include)
+    finally:
+        con.close()
+    if include:
+        return accounts_page(f"口座「{account}」を資産に含めるようにしました")
+    return accounts_page(f"口座「{account}」を資産から除外しました")
 
 
 def _period(q):
@@ -1072,23 +1267,43 @@ def parse_multipart(headers, body: bytes):
 
 
 def do_import(fields, files):
+    from .parse import parse_snapshots_file
+    from .db import add_balance_snapshot
     ps = load_profiles(CFG["profiles"])
     p = ps.get(fields.get("bank", ""))
     if not p: return import_form("設定が見つかりません", True)
-    con, cat, lines = connect(CFG["db"]), make_categorizer(load_rules(CFG["rules"])), []
-    for fn, data in files:
-        if not data: continue
-        suffix = os.path.splitext(fn)[1] or (".pdf" if p.type == "pdf" else ".csv")
-        with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as t:
-            t.write(data); path = t.name
-        try:
-            txs = parse_file(path, p)
-            a, s = insert_many(con, p.account, txs, cat, fn)
-            lines.append(f"{fn}: 読込{len(txs)}件 / 追加{a}件 / 重複スキップ{s}件")
-        except Exception as e:
-            lines.append(f"{fn}: 失敗 - {type(e).__name__}: {e}")
-        finally:
-            os.unlink(path)
+    con = connect(CFG["db"])
+    lines = []
+    if p.type == "balance":
+        for fn, data in files:
+            if not data: continue
+            with tempfile.NamedTemporaryFile(suffix=".csv", delete=False) as t:
+                t.write(data); path = t.name
+            try:
+                snapshots = parse_snapshots_file(path, p)
+                for s in snapshots:
+                    add_balance_snapshot(con, s["account"], s["date"], s["balance"], s["note"])
+                lines.append(f"{fn}: 残高{len(snapshots)}件を登録")
+            except Exception as e:
+                lines.append(f"{fn}: 失敗 - {type(e).__name__}: {e}")
+            finally:
+                os.unlink(path)
+    else:
+        cat = make_categorizer(load_rules(CFG["rules"]))
+        for fn, data in files:
+            if not data: continue
+            suffix = os.path.splitext(fn)[1] or (".pdf" if p.type == "pdf" else ".csv")
+            with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as t:
+                t.write(data); path = t.name
+            try:
+                txs = parse_file(path, p)
+                a, s = insert_many(con, p.account, txs, cat, fn)
+                lines.append(f"{fn}: 読込{len(txs)}件 / 追加{a}件 / 重複スキップ{s}件")
+            except Exception as e:
+                lines.append(f"{fn}: 失敗 - {type(e).__name__}: {e}")
+            finally:
+                os.unlink(path)
+    con.close()
     return import_form("\n".join(lines), any("失敗" in l for l in lines))
 
 
@@ -2414,6 +2629,15 @@ class H(BaseHTTPRequestHandler):
                 f = {k: v[0] for k, v in parse_qs(body.decode()).items()}
                 action = do_rename_account if self.path == "/accounts/rename" else do_unalias_account
                 self._send(action(f))
+            elif self.path == "/accounts/balance":
+                f = {k: v[0] for k, v in parse_qs(body.decode()).items()}
+                self._send(do_add_balance_snapshot(f))
+            elif self.path == "/accounts/balance/delete":
+                f = {k: v[0] for k, v in parse_qs(body.decode()).items()}
+                self._send(do_delete_balance_snapshot(f))
+            elif self.path == "/accounts/asset-toggle":
+                f = {k: v[0] for k, v in parse_qs(body.decode()).items()}
+                self._send(do_toggle_asset_inclusion(f))
             elif self.path == "/category":
                 f = {k: v[0] for k, v in parse_qs(body.decode()).items()}
                 updated = set_category(f)

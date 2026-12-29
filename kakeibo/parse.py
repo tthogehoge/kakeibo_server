@@ -91,6 +91,50 @@ def rows_to_txs(rows: list[list[str]], p: Profile, has_header: bool = True) -> l
     return out
 
 
+def rows_to_snapshots(rows: list[list[str]], p: Profile, has_header: bool = True) -> list[dict]:
+    """残高スナップショット用CSVをパースして、スナップショットのdictリストを返す。
+
+    各行が個別の預入・残高レコードに対応する（定期預金など）。
+    返すdictのキー: account, date, balance, note
+    note はJSON文字列（列名をキーとしたオブジェクト）。
+    """
+    import json
+    header = rows[0] if has_header else None
+    body = rows[1:] if has_header else rows
+    if (p.filter_column is None) != (p.filter_value is None):
+        raise ValueError("filter_column と filter_value は両方指定してください")
+    if p.balance is None:
+        raise ValueError("balanceタイプでは balance 列の指定が必要です")
+    out: list[dict] = []
+    for row in body:
+        if not any(_clean(c) for c in row): continue
+        if p.filter_column is not None:
+            if _clean(_col(row, header, p.filter_column)) != _clean(p.filter_value):
+                continue
+        ds = _col(row, header, p.date)
+        try:
+            d = parse_date(ds, p.date_format, p.era)
+        except (ValueError, TypeError):
+            continue    # 合計行・注記行などは読み飛ばす
+        bal = parse_amount(_col(row, header, p.balance))
+        if bal is None: continue
+        # 備考列をJSONオブジェクトとして保存（列名をキーにする）
+        note_obj = {}
+        if p.note is not None:
+            keys = p.note if isinstance(p.note, list) else [p.note]
+            for k in keys:
+                v = _clean(_col(row, header, k))
+                if v and v not in ("-", "－"):
+                    note_obj[str(k)] = v
+        out.append({
+            "account": p.account,
+            "date": d.isoformat(),
+            "balance": bal,
+            "note": json.dumps(note_obj, ensure_ascii=False) if note_obj else "",
+        })
+    return out
+
+
 def parse_csv(path: str | Path, p: Profile) -> list[Tx]:
     text = Path(path).read_bytes().decode(p.encoding)
     rows = list(csv.reader(io.StringIO(text), delimiter=p.delimiter))
@@ -98,6 +142,16 @@ def parse_csv(path: str | Path, p: Profile) -> list[Tx]:
     if p.skip_footer: rows = rows[:-p.skip_footer]
     has_header = isinstance(p.date, str)
     return rows_to_txs(rows, p, has_header=has_header)
+
+
+def parse_csv_snapshots(path: str | Path, p: Profile) -> list[dict]:
+    """残高スナップショット用CSVをパース。"""
+    text = Path(path).read_bytes().decode(p.encoding)
+    rows = list(csv.reader(io.StringIO(text), delimiter=p.delimiter))
+    rows = rows[p.header_row:]
+    if p.skip_footer: rows = rows[:-p.skip_footer]
+    has_header = isinstance(p.date, str)
+    return rows_to_snapshots(rows, p, has_header=has_header)
 
 
 def parse_pdf(path: str | Path, p: Profile) -> list[Tx]:
@@ -113,3 +167,8 @@ def parse_pdf(path: str | Path, p: Profile) -> list[Tx]:
 
 def parse_file(path: str | Path, p: Profile) -> list[Tx]:
     return parse_pdf(path, p) if p.type == "pdf" else parse_csv(path, p)
+
+
+def parse_snapshots_file(path: str | Path, p: Profile) -> list[dict]:
+    """残高スナップショット用ファイルをパース（CSVのみ）。"""
+    return parse_csv_snapshots(path, p)

@@ -9,7 +9,7 @@ from pathlib import Path
 class Profile:
     name: str
     account: str
-    type: str = "csv"                 # csv | pdf
+    type: str = "csv"                 # csv | pdf | balance
     encoding: str = "utf-8-sig"       # Shift-JIS系は "cp932"
     delimiter: str = ","
     header_row: int = 0               # 見出し行の位置(0始まり、ファイル先頭から)
@@ -27,6 +27,8 @@ class Profile:
     filter_column: str | int | None = None
     filter_value: str | None = None
     pdf_table_settings: dict = field(default_factory=dict)
+    # balanceタイプ用: スナップショットの備考に含める列
+    note: str | int | list | None = None
 
 
 def load_profile(path: str | Path) -> Profile:

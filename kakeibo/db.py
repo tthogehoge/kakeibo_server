@@ -39,6 +39,20 @@ CREATE TABLE IF NOT EXISTS account_aliases(
   old_name TEXT PRIMARY KEY,
   new_name TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS account_balance_snapshots(
+  id INTEGER PRIMARY KEY,
+  account TEXT NOT NULL,
+  date TEXT NOT NULL,
+  balance INTEGER NOT NULL,
+  note TEXT,
+  created_at TEXT DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS idx_balance_snapshots_account_date
+  ON account_balance_snapshots(account, date);
+CREATE TABLE IF NOT EXISTS account_settings(
+  account TEXT PRIMARY KEY,
+  include_in_assets INTEGER NOT NULL DEFAULT 1
+);
 """
 
 
@@ -160,3 +174,100 @@ def insert_many(con, account: str, txs: list[Tx], categorize, source: str = "") 
         else: skipped += 1
     con.commit()
     return added, skipped
+
+
+# --- 残高スナップショット（明細のない口座用） ---
+
+def add_balance_snapshot(con, account: str, date_str: str, balance: int, note: str = "") -> int:
+    """残高スナップショットを追加し、IDを返す。"""
+    with con:
+        cur = con.execute(
+            "INSERT INTO account_balance_snapshots(account,date,balance,note) VALUES(?,?,?,?)",
+            (account, date_str, balance, note or None),
+        )
+        return cur.lastrowid
+
+
+def delete_balance_snapshot(con, snapshot_id: int) -> bool:
+    """残高スナップショットを削除。成功時True。"""
+    with con:
+        cur = con.execute(
+            "DELETE FROM account_balance_snapshots WHERE id=?", (snapshot_id,)
+        )
+        return cur.rowcount > 0
+
+
+def list_balance_snapshots(con, account: str | None = None) -> list[sqlite3.Row]:
+    """残高スナップショット一覧を日付降順で取得。"""
+    if account:
+        return con.execute(
+            "SELECT * FROM account_balance_snapshots WHERE account=? ORDER BY date DESC, id DESC",
+            (account,),
+        ).fetchall()
+    return con.execute(
+        "SELECT * FROM account_balance_snapshots ORDER BY account, date DESC, id DESC"
+    ).fetchall()
+
+
+def latest_balance_as_of(con, account: str, as_of_date: str) -> tuple[int | None, str | None]:
+    """指定日時点での口座残高を返す。(残高, 出典) のタプル。
+
+    出典は "transaction" (明細の残高列), "snapshot" (手動登録/CSV取込), None (残高不明)。
+
+    スナップショットが存在する口座は、指定日以下の全スナップショットを合計する。
+    これは定期預金など、複数の預入が各行に記録されるケースに対応する。
+    手動で残高を修正する場合も、古いスナップショットを削除してから新規登録する運用とする。
+
+    スナップショットがない口座は、明細の残高列から最新のものを採用する。
+    """
+    # スナップショットを全件取得して合計
+    snap_rows = con.execute(
+        "SELECT date, balance FROM account_balance_snapshots "
+        "WHERE account=? AND date<=?",
+        (account, as_of_date),
+    ).fetchall()
+    if snap_rows:
+        total = sum(r["balance"] for r in snap_rows)
+        return total, "snapshot"
+
+    # スナップショットがない場合は、明細の残高列から最新を採用
+    tx_row = con.execute(
+        "SELECT date, balance FROM transactions "
+        "WHERE account=? AND balance IS NOT NULL AND date<=? "
+        "ORDER BY date DESC, id DESC LIMIT 1",
+        (account, as_of_date),
+    ).fetchone()
+    if tx_row:
+        return tx_row["balance"], "transaction"
+    return None, None
+
+
+# --- 口座設定 ---
+
+def get_account_settings(con, account: str) -> dict:
+    """口座設定を取得。デフォルトは include_in_assets=1。"""
+    row = con.execute(
+        "SELECT include_in_assets FROM account_settings WHERE account=?",
+        (account,),
+    ).fetchone()
+    return {
+        "account": account,
+        "include_in_assets": row["include_in_assets"] if row else 1,
+    }
+
+
+def set_include_in_assets(con, account: str, include: bool) -> None:
+    """口座の資産推移への含める/含めないを設定。"""
+    with con:
+        con.execute(
+            "INSERT OR REPLACE INTO account_settings(account, include_in_assets) VALUES(?,?)",
+            (account, 1 if include else 0),
+        )
+
+
+def get_excluded_asset_accounts(con) -> set[str]:
+    """資産推移から除外する口座名のセットを返す。"""
+    rows = con.execute(
+        "SELECT account FROM account_settings WHERE include_in_assets=0"
+    ).fetchall()
+    return {r["account"] for r in rows}

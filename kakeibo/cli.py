@@ -2,8 +2,8 @@ from __future__ import annotations
 import argparse, os, sys
 from pathlib import Path
 from .profile import load_profiles
-from .parse import parse_file
-from .db import connect, insert_many
+from .parse import parse_file, parse_snapshots_file
+from .db import connect, insert_many, add_balance_snapshot
 from .categorize import load_categories, load_rules, make_categorizer
 
 
@@ -13,11 +13,20 @@ def cmd_import(a):
         sys.exit(f"profile '{a.bank}' がありません。候補: {', '.join(profiles)}")
     p = profiles[a.bank]
     con = connect(a.db)
-    cat = make_categorizer(load_rules(a.rules))
-    for f in a.files:
-        txs = parse_file(f, p)
-        added, skipped = insert_many(con, p.account, txs, cat, Path(f).name)
-        print(f"{f}: 読込{len(txs)}件 / 追加{added}件 / 重複スキップ{skipped}件")
+    if p.type == "balance":
+        for f in a.files:
+            snapshots = parse_snapshots_file(f, p)
+            added = 0
+            for s in snapshots:
+                add_balance_snapshot(con, s["account"], s["date"], s["balance"], s["note"])
+                added += 1
+            print(f"{f}: 残高{added}件を登録")
+    else:
+        cat = make_categorizer(load_rules(a.rules))
+        for f in a.files:
+            txs = parse_file(f, p)
+            added, skipped = insert_many(con, p.account, txs, cat, Path(f).name)
+            print(f"{f}: 読込{len(txs)}件 / 追加{added}件 / 重複スキップ{skipped}件")
 
 
 def cmd_list(a):
