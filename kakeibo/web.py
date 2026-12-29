@@ -13,8 +13,8 @@ from .profile import load_profiles
 from .parse import Tx, parse_file
 from .db import connect, insert_many, rename_account
 from .categorize import (
-    Rule, add_rule, load_categories, load_rules, make_categorizer, matching_rule,
-    save_categories, save_rules,
+    KIND_ORDER, Rule, add_rule, load_categories, load_rules, make_categorizer,
+    matching_rule, save_categories, save_rules,
 )
 
 CFG = {
@@ -163,6 +163,79 @@ def category_label(category):
         return "空"
     parent = _CATS["parent_of"].get(category)
     return f"{parent} / {category}" if parent else category
+
+
+KIND_LABELS = {
+    "expense": "支出",
+    "income": "収入",
+    "neutral": "振替・移動など",
+    "large_income": "大型収入",
+    "large_expense": "大型支出",
+}
+
+
+def category_select_options(
+    selected="",
+    *,
+    include_empty=False,
+    empty_label="（選択してください）",
+    empty_value="",
+    orphans=None,
+    prefix_html="",
+):
+    """分類ごとの optgroup で区切ったカテゴリ option 群を返す。"""
+    parts = []
+    if prefix_html:
+        parts.append(prefix_html)
+    if include_empty:
+        sel = " selected" if (selected or "") == (empty_value or "") else ""
+        parts.append(
+            f'<option value="{h(empty_value)}"{sel}>{h(empty_label)}</option>'
+        )
+    seen = set()
+    roots_by_kind = {
+        "expense": _CATS.get("expense") or [],
+        "income": _CATS.get("income") or [],
+        "neutral": _CATS.get("neutral_roots") or [],
+        "large_income": _CATS.get("large_income") or [],
+        "large_expense": _CATS.get("large_expense") or [],
+    }
+    subcategories = _CATS.get("subcategories") or {}
+    for kind in KIND_ORDER:
+        roots = [name for name in roots_by_kind.get(kind, []) if name]
+        if not roots:
+            continue
+        label = KIND_LABELS.get(kind, kind)
+        parts.append(f'<optgroup label="{h(label)}">')
+        for parent in roots:
+            seen.add(parent)
+            sel = " selected" if selected == parent else ""
+            parts.append(f'<option value="{h(parent)}"{sel}>{h(parent)}</option>')
+            for child in subcategories.get(kind, {}).get(parent, []):
+                if not child or child in seen:
+                    continue
+                seen.add(child)
+                sel = " selected" if selected == child else ""
+                parts.append(
+                    f'<option value="{h(child)}"{sel}>　{h(child)}</option>'
+                )
+        parts.append("</optgroup>")
+    extra = []
+    for name in orphans or []:
+        if name and name not in seen:
+            extra.append(name)
+            seen.add(name)
+    if selected and selected not in seen and selected != empty_value:
+        extra.append(selected)
+    if extra:
+        parts.append('<optgroup label="その他（未登録）">')
+        for name in extra:
+            sel = " selected" if selected == name else ""
+            parts.append(
+                f'<option value="{h(name)}"{sel}>{h(category_label(name))}</option>'
+            )
+        parts.append("</optgroup>")
+    return "".join(parts)
 
 
 def rollup_category_rows(rows):
@@ -1009,16 +1082,37 @@ def transactions(q, msg="", err=False):
         args + [page_size, offset],
     ).fetchall()
     accts = [r[0] for r in con.execute("SELECT DISTINCT account FROM transactions")]
-    orphans = [r[0] for r in con.execute("SELECT DISTINCT category FROM transactions")
-               if r[0] and r[0] not in CATS]
-    catall = list(CATS) + sorted(orphans)
-    bulk_category_options = '<option value="">カテゴリを選択</option>' + "".join(
-        f'<option value="{h(c)}">{h(category_label(c))}</option>' for c in catall
+    orphans = sorted(
+        r[0] for r in con.execute("SELECT DISTINCT category FROM transactions")
+        if r[0] and r[0] not in CATS
     )
-    sel = lambda cur, vals, name: f'<select name="{name}"><option value="">{name_jp[name]}: すべて</option>' + "".join(
-        f'<option value="{h(v)}"{" selected" if v == cur else ""}>'
-        f'{h(category_label(v) if name == "category" else v)}</option>' for v in vals) + "</select>"
+    bulk_category_options = (
+        '<option value="">カテゴリを選択</option>'
+        + category_select_options("", orphans=orphans)
+    )
     name_jp = {"account": "口座", "category": "カテゴリ"}
+
+    def sel(cur, vals, name):
+        if name == "category":
+            body = category_select_options(
+                cur if cur != EMPTY_CATEGORY else "",
+                orphans=orphans,
+            )
+            empty_sel = " selected" if cur == EMPTY_CATEGORY else ""
+            return (
+                f'<select name="category">'
+                f'<option value="">{name_jp["category"]}: すべて</option>'
+                f'<option value="{h(EMPTY_CATEGORY)}"{empty_sel}>空</option>'
+                f'{body}</select>'
+            )
+        return (
+            f'<select name="{name}"><option value="">{name_jp[name]}: すべて</option>'
+            + "".join(
+                f'<option value="{h(v)}"{" selected" if v == cur else ""}>{h(v)}</option>'
+                for v in vals
+            )
+            + "</select>"
+        )
     back = h(urlencode({k: v[0] for k, v in q.items()}))
     page_params = {
         k: v[0] for k, v in q.items() if k not in ("page", "transaction_id")
@@ -1040,10 +1134,7 @@ def transactions(q, msg="", err=False):
         pagination = '<p class="pagination">' + " ".join(links) + "</p>"
     trs = ""
     for r in rows:
-        co = "".join(
-            f'<option value="{h(c)}"{" selected" if c == r["category"] else ""}>'
-            f'{h(category_label(c))}</option>' for c in catall
-        )
+        co = category_select_options(r["category"] or "", orphans=orphans)
         # 口座・摘要（毎月の日は空）。カテゴリが付いていれば検索ページにも渡す
         sq_params = {
             "account": r["account"] or "",
@@ -1088,7 +1179,7 @@ def transactions(q, msg="", err=False):
                 f'<button type="submit">削除</button></form> '
                 f'<a href="/search?{sq}">検索</a></td></tr>')
     body = f"""<div class="card"><form class="filters" method="get">
-{_period_controls(con, q, year, month, day)}{sel(g('account'), accts, 'account')}{sel(g('category'), [EMPTY_CATEGORY] + catall, 'category')}
+{_period_controls(con, q, year, month, day)}{sel(g('account'), accts, 'account')}{sel(g('category'), None, 'category')}
 <input name="q" placeholder="摘要を検索" value="{h(g('q'))}"><button>絞り込み</button> <a href="/transactions">クリア</a></form>
 <form id="bulk-category-form" method="post" action="/transactions/bulk-category" class="filters">
 <input type="hidden" name="back" value="{back}">
@@ -1369,10 +1460,12 @@ def transaction_edit_page(tx_id, msg="", err=False):
         return page("取引編集", "", "取引が見つかりません", True)
 
     orphans = [row["category"]] if row["category"] and row["category"] not in CATS else []
-    categories = list(CATS) + orphans
-    options = '<option value=""></option>' + "".join(
-        f'<option value="{h(c)}"{" selected" if c == row["category"] else ""}>{h(category_label(c))}</option>'
-        for c in categories
+    options = category_select_options(
+        row["category"] or "",
+        include_empty=True,
+        empty_label="",
+        empty_value="",
+        orphans=orphans,
     )
     balance_display = f"{yen(row['balance'])} 円" if row["balance"] is not None else "なし"
     body = f"""<div class="card"><h3>取引を編集</h3>
@@ -2069,9 +2162,10 @@ def search_page(q, msg="", err=False):
     if has_filter:
         rows = con.execute(sql + " ORDER BY date DESC, id DESC LIMIT 500", args).fetchall()
     accts = [r[0] for r in con.execute("SELECT DISTINCT account FROM transactions ORDER BY 1")]
-    orphans = [r[0] for r in con.execute("SELECT DISTINCT category FROM transactions")
-               if r[0] and r[0] not in CATS]
-    catall = list(CATS) + sorted(orphans)
+    orphans = sorted(
+        r[0] for r in con.execute("SELECT DISTINCT category FROM transactions")
+        if r[0] and r[0] not in CATS
+    )
     con.close()
 
     # 保持中のカテゴリ（クエリ）> 編集元カテゴリ > 直近選択
@@ -2096,11 +2190,13 @@ def search_page(q, msg="", err=False):
     # 検索条件の hidden（適用先カテゴリ name=category は別。filter_category は検索条件）
     hidden = "".join(f'<input type="hidden" name="{k}" value="{h(v)}">' for k, v in filt.items() if v)
     filter_cat = filt.get("filter_category", "")
+    filter_empty_sel = " selected" if filter_cat == EMPTY_CATEGORY else ""
     filter_cat_opts = (
         '<option value="">カテゴリ: すべて</option>'
-        + "".join(
-            f'<option value="{h(c)}"{" selected" if c == filter_cat else ""}>'
-            f'{h(category_label(c))}</option>' for c in [EMPTY_CATEGORY] + catall
+        f'<option value="{h(EMPTY_CATEGORY)}"{filter_empty_sel}>空</option>'
+        + category_select_options(
+            filter_cat if filter_cat != EMPTY_CATEGORY else "",
+            orphans=orphans,
         )
     )
     form = f"""<div class="card"><h3>検索</h3>
@@ -2147,10 +2243,7 @@ def search_page(q, msg="", err=False):
 
     edit_hidden = f'<input type="hidden" name="edit_index" value="{h(edit_index)}">' if edit_index else ""
     rule_btn = "ルールを更新" if edit_index else "ルール登録のみ"
-    cat_opts_one = "".join(
-        f'<option value="{h(c)}"{" selected" if c == selected_cat else ""}>'
-        f'{h(category_label(c))}</option>' for c in catall
-    )
+    cat_opts_one = category_select_options(selected_cat, orphans=orphans)
     # 検索条件の要約（ルールに使われる内容 + カテゴリ絞り込み）
     summary_parts = []
     if filt["q"]:
@@ -2607,14 +2700,14 @@ def rules_page(msg="", err=False, q=None):
             f'<button type="submit" name="action" value="delete" onclick="return confirm(\'削除しますか？\')">削除</button>'
             f"</form></td></tr>"
         )
-    categories = sorted(set(CATS) | {r.category for r in rules})
-    category_options = '<option value="">カテゴリ: すべて</option>' + "".join(
-        f'<option value="{h(category)}"{" selected" if category == category_search else ""}>'
-        f'{h(category_label(category))}</option>' for category in categories
+    rule_orphans = sorted({r.category for r in rules if r.category and r.category not in CATS})
+    category_options = (
+        '<option value="">カテゴリ: すべて</option>'
+        + category_select_options(category_search, orphans=rule_orphans)
     )
-    bulk_category_options = '<option value="">変更しない</option>' + "".join(
-        f'<option value="{h(category)}">{h(category_label(category))}</option>'
-        for category in categories
+    bulk_category_options = (
+        '<option value="">変更しない</option>'
+        + category_select_options("", orphans=rule_orphans)
     )
     direction_filter_options = (
         f'<option value=""{" selected" if not direction_filter else ""}>収支区分: すべて</option>'
