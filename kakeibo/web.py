@@ -885,11 +885,10 @@ def transactions(q, msg=""):
             sq_params["direction"] = "income"
         elif r["amount"] < 0:
             sq_params["direction"] = "expense"
+        # 行に付いているカテゴリだけ渡す（直近カテゴリは載せない。毎回同じ適用先になるのを防ぐ）
         category = (r["category"] or "").strip()
         if category not in ("", "未分類", "収入(未分類)"):
             sq_params["category"] = category
-        elif LAST_CATEGORY:
-            sq_params["category"] = LAST_CATEGORY
         sq = urlencode(sq_params)
         delete_confirmation = (
             "この明細を削除しますか？同じ口座・日付・金額・残高の再取り込みを防ぎます。"
@@ -1884,10 +1883,9 @@ def search_page(q, msg="", err=False):
     con.close()
 
     # 保持中のカテゴリ（クエリ）> 編集元カテゴリ > 直近選択
+    # クエリ（明細リンク・再検索の hidden）> ルール編集 > 直近適用
+    # 閲覧だけでは remember しない（適用・ルール登録時のみ覚える）
     selected_cat = _gq("category") or edit_rule_category or LAST_CATEGORY
-    # 明細の「検索」や再検索で渡った適用先カテゴリを直近として覚える
-    if _gq("category"):
-        remember_category(_gq("category"))
     selected_direction = filt["direction"]
     edit_query = f'<input type="hidden" name="edit" value="{h(edit_index)}">' if edit_index else ""
     # 再検索（GET）でも適用先カテゴリを落とさない

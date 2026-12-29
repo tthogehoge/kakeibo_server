@@ -297,11 +297,14 @@ class DashboardTest(unittest.TestCase):
         self.assertIn('<option value="income" selected>収入</option>', income_search)
         self.assertIn('<option value="expense" selected>支出</option>', expense_search)
         self.assertIn("給与振込", income_search)
-        self.assertNotIn("コンビニ", income_search)
+        self.assertIn('<td class="n pos">100</td>', income_search)
+        self.assertNotIn('<td class="n neg">-100</td>', income_search)
         self.assertIn("コンビニ", expense_search)
-        self.assertNotIn("給与振込", expense_search)
+        self.assertIn('<td class="n neg">-100</td>', expense_search)
+        self.assertNotIn('<td class="n pos">100</td>', expense_search)
 
-    def test_unclassified_transaction_search_uses_last_category(self):
+    def test_unclassified_transaction_search_omits_category_from_link(self):
+        """未分類の明細の検索リンクに category を付けない（直近カテゴリの固定を防ぐ）。"""
         con = connect(self.db_path)
         con.execute(
             "INSERT INTO transactions(uid,account,date,description,amount,category) "
@@ -312,8 +315,15 @@ class DashboardTest(unittest.TestCase):
         con.close()
         web.remember_category("食費")
         html = web.transactions({})
-        self.assertIn("category=%E9%A3%9F%E8%B2%BB", html)
-        self.assertNotIn("category=%E6%9C%AA%E5%88%86%E9%A1%9E", html)
+        import re
+        from urllib.parse import unquote
+        links = re.findall(r'href="/search\?([^"]+)"', html)
+        self.assertTrue(any("コンビニ" in unquote(link) for link in links))
+        for link in links:
+            if "コンビニ" in unquote(link):
+                self.assertNotIn("category=", link)
+        html = web.search_page({"account": ["A銀行"], "q": ["コンビニ"]})
+        self.assertRegex(html, r'<option value="食費"[^>]*selected')
 
     def test_search_preserves_apply_category_across_re_search(self):
         """明細の検索リンクのカテゴリが、再検索しても適用先として残る。"""
@@ -332,10 +342,11 @@ class DashboardTest(unittest.TestCase):
         })
         self.assertRegex(html, r'<option value="食費"[^>]*selected')
         self.assertIn('<input type="hidden" name="category" value="食費">', html)
-        self.assertEqual(web.LAST_CATEGORY, "食費")
-        # 再検索相当: クエリに category が無くても LAST_CATEGORY と hidden で維持
+        # 閲覧だけでは LAST_CATEGORY を更新しない
+        self.assertEqual(web.LAST_CATEGORY, "")
+        # 再検索: フォームの hidden で category が付いてくる想定
         html = web.search_page({
-            "account": ["A銀行"], "q": ["コンビニ"],
+            "account": ["A銀行"], "q": ["コンビニ"], "category": ["食費"],
         })
         self.assertRegex(html, r'<option value="食費"[^>]*selected')
         self.assertIn('<input type="hidden" name="category" value="食費">', html)
