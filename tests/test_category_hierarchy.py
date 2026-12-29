@@ -1,6 +1,7 @@
 import tempfile
 import unittest
 from pathlib import Path
+from urllib.parse import urlencode
 
 from kakeibo.categorize import load_categories, save_categories
 from kakeibo.db import connect
@@ -88,6 +89,90 @@ class CategoryHierarchyTest(unittest.TestCase):
 
         transactions = web.transactions({"category": ["食費"]})
         self.assertEqual(transactions.count("<td>test</td>"), 2)
+
+    def test_dashboard_expense_drilldown_shows_subcategory_breakdown(self):
+        save_categories(
+            self.categories_path,
+            ["食費", "住居"],
+            ["給与"],
+            ["振替"],
+            {"expense": {"食費": ["外食", "コンビニ"]}},
+        )
+        web.reload_categories()
+        con = connect(self.db_path)
+        for uid, category, amount in (
+            ("food-direct", "食費", -100),
+            ("restaurant", "外食", -200),
+            ("convenience", "コンビニ", -50),
+            ("housing", "住居", -70),
+        ):
+            con.execute(
+                "INSERT INTO transactions(uid,account,date,description,amount,category) "
+                "VALUES(?,?,?,?,?,?)",
+                (uid, "bank", "2024-01-10", uid, amount, category),
+            )
+        con.commit()
+        con.close()
+
+        html = web.dashboard({"year": ["2024"]})
+        self.assertIn(f'href="/?year=2024&{urlencode({"category": "食費"})}"', html)
+        self.assertIn('data-dashboard-drilldown="1"', html)
+        self.assertIn('id="dashboard-period-controls"', html)
+        self.assertIn('id="dashboard-income-expense-breakdown"', html)
+        self.assertIn('id="dashboard-category-breakdown"', html)
+        self.assertIn("fetch(url", html)
+        self.assertIn("window.history.pushState", html)
+        self.assertIn('window.addEventListener("popstate"', html)
+
+        html = web.dashboard({"year": ["2024"], "category": ["食費"]})
+        self.assertIn("支出内訳: 食費", html)
+        self.assertIn("食費の内訳（2024年）", html)
+        self.assertIn("食費（親カテゴリ）", html)
+        self.assertIn("外食", html)
+        self.assertIn("コンビニ", html)
+        self.assertNotIn(">住居</a>", html)
+        self.assertIn(">-100</td>", html)
+        self.assertIn(">-200</td>", html)
+        self.assertIn(">-50</td>", html)
+        self.assertIn(
+            f'href="/transactions?year=2024&{urlencode({"category": "外食"})}"', html
+        )
+        self.assertIn('href="/?year=2024"', html)
+
+        all_period_html = web.dashboard({"category": ["食費"]})
+        self.assertIn("食費の内訳（全期間）", all_period_html)
+        self.assertIn("外食", all_period_html)
+
+    def test_dashboard_orders_rolled_up_categories_by_total_amount(self):
+        save_categories(
+            self.categories_path,
+            ["食費", "住居"],
+            ["給与"],
+            ["振替"],
+            {"expense": {"食費": ["外食", "コンビニ"]}},
+        )
+        web.reload_categories()
+        con = connect(self.db_path)
+        for uid, category, amount in (
+            ("housing", "住居", -150),
+            ("restaurant", "外食", -100),
+            ("convenience", "コンビニ", -100),
+        ):
+            con.execute(
+                "INSERT INTO transactions(uid,account,date,description,amount,category) "
+                "VALUES(?,?,?,?,?,?)",
+                (uid, "bank", "2024-01-10", uid, amount, category),
+            )
+        con.commit()
+        con.close()
+
+        html = web.dashboard({"year": ["2024"]})
+        category_table = html.split('id="dashboard-category-breakdown"', 1)[1]
+        self.assertLess(category_table.index("食費</a>"), category_table.index("住居</a>"))
+        breakdown = html.split('id="dashboard-income-expense-breakdown"', 1)[1].split(
+            'id="dashboard-category-breakdown"', 1
+        )[0]
+        self.assertLess(breakdown.index("食費</a>"), breakdown.index("住居</a>"))
 
     def test_cannot_create_a_third_level_by_moving_parent(self):
         save_categories(

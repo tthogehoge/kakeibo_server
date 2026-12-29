@@ -78,6 +78,59 @@ form.inline{display:inline}.filters{display:flex;gap:8px;flex-wrap:wrap;margin-b
 """
 
 
+DASHBOARD_JS = r"""
+(() => {
+  const sectionIds = [
+    "dashboard-period-controls",
+    "dashboard-income-expense-breakdown",
+    "dashboard-category-breakdown"
+  ];
+  let latestRequest = 0;
+
+  function replaceDashboardSections(nextDocument) {
+    const replacements = sectionIds.map(id => {
+      const current = document.getElementById(id);
+      const next = nextDocument.getElementById(id);
+      if (!current || !next) throw new Error("ダッシュボードの内訳を取得できませんでした");
+      return [current, next];
+    });
+    replacements.forEach(([current, next]) => {
+      current.replaceWith(document.importNode(next, true));
+    });
+  }
+
+  async function updateDashboard(url, push) {
+    const request = ++latestRequest;
+    const response = await fetch(url, {headers: {"Accept": "text/html"}});
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    const html = await response.text();
+    if (request !== latestRequest) return;
+    const nextDocument = new DOMParser().parseFromString(html, "text/html");
+    replaceDashboardSections(nextDocument);
+    if (push) window.history.pushState({}, "", url);
+  }
+
+  document.addEventListener("click", event => {
+    if (!(event.target instanceof Element)) return;
+    const link = event.target.closest("a[data-dashboard-drilldown]");
+    if (!link || event.defaultPrevented || event.button !== 0 ||
+        event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+    event.preventDefault();
+    const url = link.getAttribute("href");
+    updateDashboard(url, true).catch(() => {
+      window.location.href = url;
+    });
+  });
+
+  window.addEventListener("popstate", () => {
+    updateDashboard(window.location.href, false).catch(() => {
+      window.location.reload();
+    });
+  });
+})();
+"""
+
+
 def yen(n): return f"{n:,}"
 def cls(n): return "pos" if n is not None and n > 0 else "neg" if n is not None and n < 0 else ""
 
@@ -176,9 +229,13 @@ def pie_chart(items, month, year=""):
         share = value / total
         end_angle = angle + share * 360
         color = colors[i % len(colors)]
+        category_query = urlencode({"category": item["name"]})
+        custom_href = "href" in item
+        href = item.get("href") if custom_href else f"/transactions?{scope}&{category_query}"
+        drilldown_attr = ' data-dashboard-drilldown="1"' if item.get("dashboard_drilldown") else ""
         tooltip = h(f'{item["name"]}\n{yen(value)}円\n比率 {share * 100:.1f}%')
         if len(items) == 1:
-            segments.append(
+            segment = (
                 f'<circle class="pie-slice" cx="100" cy="100" r="80" fill="{color}" '
                 f'data-tooltip="{tooltip}"><title>{tooltip}</title></circle>'
             )
@@ -188,15 +245,21 @@ def pie_chart(items, month, year=""):
             end_x = 100 + 80 * math.cos(math.radians(end_angle))
             end_y = 100 + 80 * math.sin(math.radians(end_angle))
             large_arc = 1 if end_angle - angle > 180 else 0
-            segments.append(
+            segment = (
                 f'<path class="pie-slice" data-tooltip="{tooltip}" d="M 100 100 L {start_x:.3f} {start_y:.3f} '
                 f'A 80 80 0 {large_arc} 1 {end_x:.3f} {end_y:.3f} Z" fill="{color}">'
                 f'<title>{h(item["name"])}: {yen(value)}円</title></path>'
             )
+        segments.append(
+            f'<a href="{href}"{drilldown_attr}>{segment}</a>' if href and custom_href else segment
+        )
+        if href:
+            label = f'<a href="{href}"{drilldown_attr}>{h(item["name"])}</a>'
+        else:
+            label = h(item["name"])
         legend.append(
             f'<tr><td><span class="pie-dot" style="background:{color}"></span>'
-            f'<a href="/transactions?{h(scope)}&category={urlencode({"category": item["name"]})[9:]}">'
-            f'{h(item["name"])}</a></td>'
+            f'{label}</td>'
             f'<td>{yen(value)}円</td><td>{share * 100:.1f}%</td></tr>'
         )
         angle = end_angle
@@ -402,14 +465,45 @@ def dashboard(q):
         category_scope = selected_month
         category_filter = f"month={selected_month}"
 
+    if view == "all":
+        dashboard_filter = ""
+    elif view == "month":
+        dashboard_filter = f"year={selected_year}"
+    else:
+        dashboard_filter = f"year={selected_year}&month={selected_month}"
+
+    def category_url(category, dashboard_link=False):
+        scope = dashboard_filter if dashboard_link else category_filter
+        query = scope + ("&" if scope else "") + urlencode({"category": category})
+        return ("/?" if dashboard_link else "/transactions?") + query
+
+    dashboard_url = f"/?{dashboard_filter}" if dashboard_filter else "/"
     cat_sql = (f"SELECT category, SUM(amount) s FROM transactions WHERE amount<0"
                f"{' AND ' + category_where if category_where else ''}"
                f"{not_excluded}"
                " GROUP BY category ORDER BY s")
-    cats = rollup_category_rows(
-        con.execute(cat_sql, category_args + excluded).fetchall()
-    )
-    tot = -sum(c["s"] for c in cats) or 1
+    expense_rows = con.execute(cat_sql, category_args + excluded).fetchall()
+    cats = sorted(rollup_category_rows(expense_rows), key=lambda row: row["s"])
+    expense_subcategories = _CATS["subcategories"].get("expense", {})
+    selected_category = q.get("category", [""])[0]
+    if (selected_category not in {c["category"] for c in cats}
+            or not expense_subcategories.get(selected_category)):
+        selected_category = ""
+
+    detail_cats = []
+    if selected_category:
+        detail_totals = {}
+        for row in expense_rows:
+            category = row["category"] or "未分類"
+            if (category == selected_category
+                    or _CATS["parent_of"].get(category) == selected_category):
+                detail_totals[category] = detail_totals.get(category, 0) + row["s"]
+        detail_cats = [
+            {"category": category, "s": amount}
+            for category, amount in sorted(detail_totals.items(), key=lambda item: item[1])
+        ]
+    display_cats = detail_cats if selected_category else cats
+    tot = -sum(c["s"] for c in display_cats) or 1
     income_items = []
     expense_items = []
     if view in ("month", "day"):
@@ -421,9 +515,29 @@ def dashboard(q):
         ).fetchall()
         income_items = [
             {"name": r["category"], "value": r["s"]}
-            for r in rollup_category_rows(income_rows)
+            for r in sorted(
+                rollup_category_rows(income_rows), key=lambda row: row["s"], reverse=True
+            )
         ]
-        expense_items = [{"name": r["category"] or "未分類", "value": -r["s"]} for r in cats]
+        if selected_category:
+            for r in detail_cats:
+                category = r["category"]
+                direct_parent = category == selected_category
+                expense_items.append({
+                    "name": f"{selected_category}（親カテゴリ）" if direct_parent else category,
+                    "value": -r["s"],
+                    "href": None if direct_parent else category_url(category),
+                })
+        else:
+            for r in cats:
+                category = r["category"] or "未分類"
+                drilldown = bool(expense_subcategories.get(category))
+                expense_items.append({
+                    "name": category,
+                    "value": -r["s"],
+                    "href": category_url(category, dashboard_link=drilldown),
+                    "dashboard_drilldown": drilldown,
+                })
 
     asset_rows = asset_trend(con, view, selected_year, selected_month)
     asset_current = asset_rows[-1]["value"] if asset_rows else 0
@@ -442,10 +556,12 @@ def dashboard(q):
                 f'<option value="{month}"{" selected" if month == selected_month else ""}>'
                 f'{month_number}月</option>'
             )
-    control = '<form class="filters" method="get">'
+    control = '<form class="filters" id="dashboard-period-controls" method="get">'
     control += f'<label>年 <select name="year" onchange="this.form.submit()">{year_opts}</select></label>'
     if selected_year:
         control += f'<label>月 <select name="month" onchange="this.form.submit()">{month_opts}</select></label>'
+    if selected_category:
+        control += f'<input type="hidden" name="category" value="{h(selected_category)}">'
     control += '</form>'
 
     trs = ""
@@ -462,19 +578,49 @@ def dashboard(q):
                f'<td class="n neg">{yen(r["exp"] or 0)}</td><td class="n {cls(r["net"])}">{yen(r["net"])}</td>' \
                f'<td><a href="{h(detail)}">明細</a></td></tr>'
     period_url = f"/transactions?{category_filter}" if category_filter else "/transactions"
-    category_query = f"{category_filter}&" if category_filter else ""
-    crow = "".join(f'<tr><td><a href="/transactions?{category_query}{urlencode({"category": c["category"] or ""})}">'
-                   f'{h(c["category"] or "")}</a></td>'
-                   f'<td class="n neg">{yen(c["s"])}</td><td style="width:45%"><div style="background:#d9534f;height:10px;width:{-c["s"] / tot * 100:.1f}%"></div></td>'
-                   f'<td class="n">{-c["s"] / tot * 100:.1f}%</td></tr>' for c in cats)
-    breakdown = ""
+    crow_parts = []
+    for c in display_cats:
+        category = c["category"] or "未分類"
+        direct_parent = bool(selected_category) and category == selected_category
+        label = f"{selected_category}（親カテゴリ）" if direct_parent else category
+        drilldown_attr = ""
+        if selected_category:
+            href = None if direct_parent else category_url(category)
+            title = ""
+        else:
+            drilldown = bool(expense_subcategories.get(category))
+            href = category_url(category, dashboard_link=drilldown)
+            title = ' title="サブカテゴリの内訳を表示"' if drilldown else ""
+            drilldown_attr = ' data-dashboard-drilldown="1"' if drilldown else ""
+        name_html = f'<a href="{href}"{title}{drilldown_attr}>{h(label)}</a>' if href else h(label)
+        crow_parts.append(
+            f'<tr><td>{name_html}</td>'
+            f'<td class="n neg">{yen(c["s"])}</td><td style="width:45%"><div style="background:#d9534f;height:10px;width:{-c["s"] / tot * 100:.1f}%"></div></td>'
+            f'<td class="n">{-c["s"] / tot * 100:.1f}%</td></tr>'
+        )
+    crow = "".join(crow_parts)
+    category_table_title = (
+        f"{selected_category}の内訳（{category_scope}）" if selected_category
+        else f"カテゴリ別支出（{category_scope}）"
+    )
+    category_back = (
+        f'<p><a href="{dashboard_url}" data-dashboard-drilldown="1">← カテゴリ別支出に戻る</a></p>'
+        if selected_category else ""
+    )
+    breakdown_card = ""
     if view in ("month", "day"):
         pie_year = selected_year if view == "month" else ""
-        breakdown = f"""<div class="card">{period_heading(f"{category_scope} の収入・支出内訳", period_url)}
+        expense_heading = f"支出内訳: {selected_category}" if selected_category else "支出内訳"
+        expense_back = (
+            f'<a href="{dashboard_url}" data-dashboard-drilldown="1">支出内訳に戻る</a>'
+            if selected_category else ""
+        )
+        breakdown_card = f"""<div class="card">{period_heading(f"{category_scope} の収入・支出内訳", period_url)}
 <div class="pie-grid">
 <div class="pie-card"><h4>収入内訳</h4>{pie_chart(income_items, selected_month, pie_year)}</div>
-<div class="pie-card"><h4>支出内訳</h4>{pie_chart(expense_items, selected_month, pie_year)}</div>
+<div class="pie-card"><h4>{h(expense_heading)}</h4>{expense_back}{pie_chart(expense_items, selected_month, pie_year)}</div>
 </div></div>"""
+    breakdown = f'<div id="dashboard-income-expense-breakdown">{breakdown_card}</div>'
     if view == "day":
         asset_scope = selected_month
     elif view == "month":
@@ -494,8 +640,9 @@ def dashboard(q):
 <table><tr><th>{table_label}</th><th class="n">収入</th><th class="n">支出</th><th class="n">差引</th><th>明細</th></tr>{trs}</table></div>
 {breakdown}
 {asset_section}
-<div class="card">{period_heading(f"カテゴリ別支出（{category_scope}）", period_url)}
-<table>{crow or "<tr><td>データなし</td></tr>"}</table></div>"""
+<div class="card" id="dashboard-category-breakdown">{period_heading(category_table_title, period_url)}{category_back}
+<table>{crow or "<tr><td>データなし</td></tr>"}</table></div>
+<script>{DASHBOARD_JS}</script>"""
     con.close()
     return page("ダッシュボード", body)
 
