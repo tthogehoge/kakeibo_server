@@ -87,7 +87,13 @@ class CategoryHierarchyTest(unittest.TestCase):
         self.assertIn("300", html)
         self.assertNotIn("食費 / 外食", html)
 
+        # 既定は親カテゴリのみ
         transactions = web.transactions({"category": ["食費"]})
+        self.assertEqual(transactions.count("<td>test</td>"), 1)
+        # サブカテゴリも含む
+        transactions = web.transactions({
+            "category": ["食費"], "category_with_children": ["1"],
+        })
         self.assertEqual(transactions.count("<td>test</td>"), 2)
 
     def test_dashboard_expense_drilldown_shows_subcategory_breakdown(self):

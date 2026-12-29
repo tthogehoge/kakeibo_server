@@ -238,6 +238,50 @@ def category_select_options(
     return "".join(parts)
 
 
+def _truthy(v) -> bool:
+    return (v or "").strip().lower() in ("1", "true", "on", "yes")
+
+
+def category_has_children(category) -> bool:
+    if not category:
+        return False
+    return bool(
+        _CATS["subcategories"].get(_CATS["kind_of"].get(category, ""), {}).get(category)
+    )
+
+
+def transactions_category_query(category, with_children=None) -> dict:
+    """明細ページへのカテゴリリンク用クエリ。親は既定で子も含める。"""
+    q = {"category": category}
+    if with_children is None:
+        with_children = category_has_children(category)
+    if with_children:
+        q["category_with_children"] = "1"
+    return q
+
+
+def apply_category_filter(sql, args, category, with_children=False):
+    """カテゴリ絞り込み。with_children が真で親に子があるときだけ子も含める。"""
+    if category == EMPTY_CATEGORY:
+        return sql + " AND (category IS NULL OR category='')", args
+    if not category:
+        return sql, args
+    children = _CATS["subcategories"].get(_CATS["kind_of"].get(category, ""), {})
+    descendants = children.get(category, [])
+    if with_children and descendants:
+        values = [category] + list(descendants)
+        sql += " AND category IN (" + ",".join("?" for _ in values) + ")"
+        args = list(args) + values
+        return sql, args
+    if category in ("未分類", "収入(未分類)"):
+        sql += " AND (category=? OR category IS NULL OR category='')"
+        args = list(args) + [category]
+        return sql, args
+    sql += " AND category=?"
+    args = list(args) + [category]
+    return sql, args
+
+
 def rollup_category_rows(rows):
     totals = {}
     for row in rows:
@@ -548,7 +592,11 @@ def dashboard(q):
 
     def category_url(category, dashboard_link=False):
         scope = dashboard_filter if dashboard_link else category_filter
-        query = scope + ("&" if scope else "") + urlencode({"category": category})
+        if dashboard_link:
+            params = {"category": category}
+        else:
+            params = transactions_category_query(category)
+        query = scope + ("&" if scope else "") + urlencode(params)
         return ("/?" if dashboard_link else "/transactions?") + query
 
     dashboard_url = f"/?{dashboard_filter}" if dashboard_filter else "/"
@@ -1038,21 +1086,8 @@ def transactions(q, msg="", err=False):
                        (day, "substr(date,1,10)"), (g("account"), "account")):
         if value: sql += f" AND {col}=?"; args.append(value)
     if g("q"): sql += " AND description LIKE ?"; args.append(f"%{g('q')}%")
-    if g("category") == EMPTY_CATEGORY:
-        sql += " AND (category IS NULL OR category='')"
-    elif g("category"):
-        children = _CATS["subcategories"].get(_CATS["kind_of"].get(g("category"), ""), {})
-        descendants = children.get(g("category"), [])
-        if descendants:
-            values = [g("category")] + descendants
-            sql += " AND category IN (" + ",".join("?" for _ in values) + ")"
-            args.extend(values)
-        elif g("category") in ("未分類", "収入(未分類)"):
-            # 空・NULL も未分類扱い
-            sql += " AND (category=? OR category IS NULL OR category='')"
-            args.append(g("category"))
-        else:
-            sql += " AND category=?"; args.append(g("category"))
+    with_children = _truthy(g("category_with_children"))
+    sql, args = apply_category_filter(sql, args, g("category"), with_children)
     count, total = con.execute("SELECT COUNT(*), COALESCE(SUM(amount),0) " + sql, args).fetchone()
     page_size = 500
     try:
@@ -1180,6 +1215,7 @@ def transactions(q, msg="", err=False):
                 f'<a href="/search?{sq}">検索</a></td></tr>')
     body = f"""<div class="card"><form class="filters" method="get">
 {_period_controls(con, q, year, month, day)}{sel(g('account'), accts, 'account')}{sel(g('category'), None, 'category')}
+<label><input type="checkbox" name="category_with_children" value="1"{" checked" if _truthy(g("category_with_children")) else ""}> サブカテゴリも含む</label>
 <input name="q" placeholder="摘要を検索" value="{h(g('q'))}"><button>絞り込み</button> <a href="/transactions">クリア</a></form>
 <form id="bulk-category-form" method="post" action="/transactions/bulk-category" class="filters">
 <input type="hidden" name="back" value="{back}">
@@ -1674,7 +1710,7 @@ def large_page(q):
             rolled[parent] = rolled.get(parent, 0) + r["s"]
         items = sorted(rolled.items(), key=lambda x: abs(x[1]), reverse=True)
         body_rows = "".join(
-            f'<tr><td><a href="/transactions?{h(filt + ("&" if filt else "") + urlencode({"category": name}))}">'
+            f'<tr><td><a href="/transactions?{h(filt + ("&" if filt else "") + urlencode(transactions_category_query(name)))}">'
             f'{h(category_label(name))}</a></td>'
             f'<td class="n {cls(val)}">{yen(val)}</td></tr>'
             for name, val in items
@@ -2058,21 +2094,8 @@ def _search_filters(q):
         sql += " AND amount>0"
     elif direction == "expense":
         sql += " AND amount<0"
-    if filter_category == EMPTY_CATEGORY:
-        sql += " AND (category IS NULL OR category='')"
-    elif filter_category:
-        children = _CATS["subcategories"].get(_CATS["kind_of"].get(filter_category, ""), {})
-        descendants = children.get(filter_category, [])
-        if descendants:
-            values = [filter_category] + descendants
-            sql += " AND category IN (" + ",".join("?" for _ in values) + ")"
-            args.extend(values)
-        elif filter_category in ("未分類", "収入(未分類)"):
-            # 空・NULL も未分類扱い
-            sql += " AND (category=? OR category IS NULL OR category='')"
-            args.append(filter_category)
-        else:
-            sql += " AND category=?"; args.append(filter_category)
+    with_children = _truthy(g("filter_with_children"))
+    sql, args = apply_category_filter(sql, args, filter_category, with_children)
     d0 = d1 = None
     try:
         if day_from:
@@ -2121,6 +2144,7 @@ def _search_filters(q):
         "day_from": day_from, "day_to": day_to,
         "direction": direction,
         "filter_category": filter_category,
+        "filter_with_children": "1" if with_children else "",
         "amount_min": amount_min_s, "amount_max": amount_max_s,
         "q_exact": "1" if q_exact else "",
     }
@@ -2209,6 +2233,7 @@ def search_page(q, msg="", err=False):
 <label><input type="checkbox" name="q_exact" value="1"{" checked" if filt.get("q_exact") else ""}> 摘要を完全一致</label>
 <label>収支区分 <select name="direction">{direction_options}</select></label>
 <select name="filter_category">{filter_cat_opts}</select>
+<label><input type="checkbox" name="filter_with_children" value="1"{" checked" if filt.get("filter_with_children") else ""}> サブカテゴリも含む</label>
 {edit_query}{edit_category_query}
 <label>毎月の日
 <input type="number" name="day_from" min="1" max="31" value="{h(filt["day_from"])}" style="width:3.5em" title="開始（空=条件なし）">
@@ -2223,7 +2248,7 @@ def search_page(q, msg="", err=False):
 <button type="submit">検索</button>
 <a href="/search">クリア</a>
 </form>
-<p style="font-size:13px;color:#666">明細の「検索」からは口座・摘要と金額に応じた収支区分が入ります。収支区分は検索結果を絞り込み、ルール登録にも使います。「カテゴリ」は検索結果の絞り込み用です。下の適用・ルールで選ぶカテゴリは別（付け替え先）です。金額は符号を無視した絶対値（例: 10000円以下 → 上限に10000）で、ルール登録にも使います。「摘要を完全一致」にすると部分一致ではなく摘要全体が一致する明細だけを対象にし、ルール登録時も完全一致になります。「口座をすべてで検索」は口座条件を外して同じ条件で再検索します。</p>
+<p style="font-size:13px;color:#666">明細の「検索」からは口座・摘要と金額に応じた収支区分が入ります。収支区分は検索結果を絞り込み、ルール登録にも使います。「カテゴリ」は検索結果の絞り込み用です（初期は親カテゴリのみ。サブカテゴリも含むにチェックで子も対象）。下の適用・ルールで選ぶカテゴリは別（付け替え先）です。金額は符号を無視した絶対値（例: 10000円以下 → 上限に10000）で、ルール登録にも使います。「摘要を完全一致」にすると部分一致ではなく摘要全体が一致する明細だけを対象にし、ルール登録時も完全一致になります。「口座をすべてで検索」は口座条件を外して同じ条件で再検索します。</p>
 </div>"""
 
     if not has_filter:
@@ -2259,7 +2284,11 @@ def search_page(q, msg="", err=False):
         a, b = filt["day_from"] or filt["day_to"], filt["day_to"] or filt["day_from"]
         summary_parts.append(f"毎月{h(a)}" + (f"〜{h(b)}日" if a != b else "日"))
     if filt.get("filter_category"):
-        summary_parts.append(f"カテゴリ「{h(category_label(filt['filter_category']))}」")
+        label = h(category_label(filt["filter_category"]))
+        if filt.get("filter_with_children"):
+            summary_parts.append(f"カテゴリ「{label}」（サブカテゴリ含む）")
+        else:
+            summary_parts.append(f"カテゴリ「{label}」（このカテゴリのみ）")
     if filt.get("amount_min") or filt.get("amount_max"):
         amin, amax = filt.get("amount_min") or "", filt.get("amount_max") or ""
         if amin and amax:
@@ -2321,6 +2350,8 @@ def _search_page_q(fields, cat="", edit_index=""):
     filter_category = _one_field(fields, "filter_category")
     if filter_category:
         q["filter_category"] = filter_category
+    if _one_field(fields, "filter_with_children") in ("1", "true", "on", "yes"):
+        q["filter_with_children"] = "1"
     amount_min = _one_field(fields, "amount_min")
     if amount_min:
         q["amount_min"] = amount_min
