@@ -1,9 +1,10 @@
 """rules.toml のキーワードで自動分類。上から順に最初に一致したものを採用。
 
 ルールは keyword（必須）に加え、任意で account（口座）、day_from/day_to（毎月の日の幅）、
-amount_min/amount_max（金額の絶対値・円）を指定できる。
+amount_min/amount_max（金額の絶対値・円）、exact（摘要の完全一致）を指定できる。
 例: 毎月23〜27日・A銀行・摘要に「給与」→ 給与
 例: 摘要に「ATM」・金額10000円以下 → 現金
+例: 摘要が「給与振込」と完全一致 → 給与
 旧形式の day のみ指定も day_from=day_to として読み込む。
 """
 from __future__ import annotations
@@ -26,6 +27,7 @@ class Rule:
     keyword_raw: str = ""
     account_raw: str = ""
     direction: str = ""  # "" = income/expense both, otherwise income | expense
+    keyword_exact: bool = False  # True なら摘要の完全一致（正規化後）
 
 
 def _norm(s: str) -> str:
@@ -95,6 +97,7 @@ def load_rules(path="rules.toml") -> list[Rule]:
         amount_min = _parse_amount(r.get("amount_min"))
         amount_max = _parse_amount(r.get("amount_max"))
         amount_min, amount_max = _normalize_amount_range(amount_min, amount_max)
+        keyword_exact = bool(r.get("exact") or r.get("keyword_exact"))
         out.append(Rule(
             keyword=_norm(kw),
             category=cat,
@@ -106,6 +109,7 @@ def load_rules(path="rules.toml") -> list[Rule]:
             keyword_raw=kw,
             account_raw=acc,
             direction=direction,
+            keyword_exact=keyword_exact,
         ))
     return out
 
@@ -124,7 +128,10 @@ def matching_rule(t: Tx, account: str, rules: list[Rule]) -> Rule | None:
     normalized_account = _norm(account)
     day = t.date.day if t.date else None
     for rule in rules:
-        if rule.keyword not in description:
+        if rule.keyword_exact:
+            if description != rule.keyword:
+                continue
+        elif rule.keyword not in description:
             continue
         if rule.account and rule.account != normalized_account:
             continue
@@ -154,6 +161,7 @@ def add_rule(
     direction: str = "",
     amount_min: int | None = None,
     amount_max: int | None = None,
+    keyword_exact: bool = False,
 ) -> None:
     """rules.toml にルールを1件追記する。"""
     keyword = (keyword or "").strip()
@@ -211,6 +219,8 @@ def add_rule(
         lines.append(f"amount_min = {amount_min}")
     if amount_max is not None:
         lines.append(f"amount_max = {amount_max}")
+    if keyword_exact:
+        lines.append("exact = true")
     lines.append("")
     path.write_text(existing + "\n".join(lines), encoding="utf-8")
 
@@ -222,7 +232,7 @@ def save_rules(path: str | Path, rules: list[Rule]) -> None:
 
     lines = [
         "# 分類ルール（上から順に最初に一致したものを採用＝先勝ち）",
-        "# keyword 必須。任意: account / day_from / day_to / amount_min / amount_max",
+        "# keyword 必須。任意: account / day_from / day_to / amount_min / amount_max / exact",
         "",
     ]
     for r in rules:
@@ -243,6 +253,8 @@ def save_rules(path: str | Path, rules: list[Rule]) -> None:
             lines.append(f"amount_min = {r.amount_min}")
         if r.amount_max is not None:
             lines.append(f"amount_max = {r.amount_max}")
+        if r.keyword_exact:
+            lines.append("exact = true")
         lines.append("")
     Path(path).write_text("\n".join(lines), encoding="utf-8")
 

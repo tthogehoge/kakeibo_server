@@ -1766,6 +1766,10 @@ def _search_filters(q):
     day_from, day_to = g("day_from"), g("day_to")
     filter_category = g("filter_category")
     amount_min_s, amount_max_s = g("amount_min"), g("amount_max")
+    q_exact = g("q_exact") in ("1", "true", "on", "yes")
+    # 「口座をすべてで検索」は account を無視
+    if g("all_accounts") in ("1", "true", "on", "yes"):
+        account = ""
     sql, args = "SELECT * FROM transactions WHERE 1=1", []
     if date_from:
         sql += " AND date>=?"; args.append(date_from)
@@ -1774,7 +1778,12 @@ def _search_filters(q):
     if account:
         sql += " AND account=?"; args.append(account)
     if desc:
-        sql += " AND description LIKE ?"; args.append(f"%{desc}%")
+        if q_exact:
+            sql += " AND description=?"
+            args.append(desc)
+        else:
+            sql += " AND description LIKE ?"
+            args.append(f"%{desc}%")
     if direction == "income":
         sql += " AND amount>0"
     elif direction == "expense":
@@ -1843,6 +1852,7 @@ def _search_filters(q):
         "direction": direction,
         "filter_category": filter_category,
         "amount_min": amount_min_s, "amount_max": amount_max_s,
+        "q_exact": "1" if q_exact else "",
     }
 
 
@@ -1857,6 +1867,7 @@ def search_page(q, msg="", err=False):
     edit_index = _gq("edit")
     edit_rule_category = ""
     edit_rule_direction = ""
+    edit_rule_exact = False
     if edit_index:
         try:
             idx = int(edit_index)
@@ -1866,9 +1877,13 @@ def search_page(q, msg="", err=False):
         if 0 <= idx < len(edit_rules):
             edit_rule_category = edit_rules[idx].category
             edit_rule_direction = edit_rules[idx].direction
+            edit_rule_exact = bool(edit_rules[idx].keyword_exact)
     if "direction" not in q and edit_rule_direction:
         q = dict(q)
         q["direction"] = edit_rule_direction
+    if edit_rule_exact and "q_exact" not in q:
+        q = dict(q)
+        q["q_exact"] = "1"
 
     con = connect(CFG["db"])
     sql, args, filt = _search_filters(q)
@@ -1916,7 +1931,9 @@ def search_page(q, msg="", err=False):
 <label>開始日 <input type="date" name="date_from" value="{h(filt["date_from"])}"></label>
 <label>終了日 <input type="date" name="date_to" value="{h(filt["date_to"])}"></label>
 <select name="account">{acct_opts}</select>
-<input name="q" placeholder="摘要（部分一致）" value="{h(filt["q"])}" size="20">
+<button type="submit" name="all_accounts" value="1" title="口座条件を外して再検索">口座をすべてで検索</button>
+<input name="q" placeholder="摘要" value="{h(filt["q"])}" size="20">
+<label><input type="checkbox" name="q_exact" value="1"{" checked" if filt.get("q_exact") else ""}> 摘要を完全一致</label>
 <label>収支区分 <select name="direction">{direction_options}</select></label>
 <select name="filter_category">{filter_cat_opts}</select>
 {edit_query}{edit_category_query}
@@ -1933,7 +1950,7 @@ def search_page(q, msg="", err=False):
 <button type="submit">検索</button>
 <a href="/search">クリア</a>
 </form>
-<p style="font-size:13px;color:#666">明細の「検索」からは口座・摘要と金額に応じた収支区分が入ります。収支区分は検索結果を絞り込み、ルール登録にも使います。「カテゴリ」は検索結果の絞り込み用です。下の適用・ルールで選ぶカテゴリは別（付け替え先）です。金額は符号を無視した絶対値（例: 10000円以下 → 上限に10000）で、ルール登録にも使います。</p>
+<p style="font-size:13px;color:#666">明細の「検索」からは口座・摘要と金額に応じた収支区分が入ります。収支区分は検索結果を絞り込み、ルール登録にも使います。「カテゴリ」は検索結果の絞り込み用です。下の適用・ルールで選ぶカテゴリは別（付け替え先）です。金額は符号を無視した絶対値（例: 10000円以下 → 上限に10000）で、ルール登録にも使います。「摘要を完全一致」にすると部分一致ではなく摘要全体が一致する明細だけを対象にし、ルール登録時も完全一致になります。「口座をすべてで検索」は口座条件を外して同じ条件で再検索します。</p>
 </div>"""
 
     if not has_filter:
@@ -1958,7 +1975,10 @@ def search_page(q, msg="", err=False):
     # 検索条件の要約（ルールに使われる内容 + カテゴリ絞り込み）
     summary_parts = []
     if filt["q"]:
-        summary_parts.append(f"摘要に「{h(filt['q'])}」")
+        if filt.get("q_exact"):
+            summary_parts.append(f"摘要が「{h(filt['q'])}」と完全一致")
+        else:
+            summary_parts.append(f"摘要に「{h(filt['q'])}」")
     if filt["account"]:
         summary_parts.append(f"口座「{h(filt['account'])}」")
     if filt["direction"]:
@@ -2019,6 +2039,8 @@ def _search_page_q(fields, cat="", edit_index=""):
         "day_from": _one_field(fields, "day_from"),
         "day_to": _one_field(fields, "day_to"),
     }
+    if _one_field(fields, "q_exact") in ("1", "true", "on", "yes"):
+        q["q_exact"] = "1"
     if cat:
         q["category"] = cat
     direction = _one_field(fields, "direction")
@@ -2047,6 +2069,7 @@ def _save_rule_from_search(fields):
     cat = _one_field(fields, "category")
     rule_account = _one_field(fields, "account")
     direction = _one_field(fields, "direction")
+    keyword_exact = _one_field(fields, "q_exact") in ("1", "true", "on", "yes")
     rdf, rdt = _one_field(fields, "day_from"), _one_field(fields, "day_to")
     amin_s, amax_s = _one_field(fields, "amount_min"), _one_field(fields, "amount_max")
     edit_index = _one_field(fields, "edit_index")
@@ -2102,6 +2125,7 @@ def _save_rule_from_search(fields):
         keyword_raw=keyword,
         account_raw=rule_account,
         direction=direction,
+        keyword_exact=keyword_exact,
     )
     try:
         if edit_index != "":
@@ -2115,11 +2139,14 @@ def _save_rule_from_search(fields):
         else:
             add_rule(CFG["rules"], keyword, cat, account=rule_account,
                      day_from=day_from, day_to=day_to, direction=direction,
-                     amount_min=amount_min, amount_max=amount_max)
+                     amount_min=amount_min, amount_max=amount_max,
+                     keyword_exact=keyword_exact)
             verb = "登録"
     except Exception as e:
         return False, None, None, search_page(fields, f"ルール保存に失敗: {e}", True)
     parts = [f"「{keyword}」→「{cat}」"]
+    if keyword_exact:
+        parts.append("摘要完全一致")
     if rule_account:
         parts.append(f"口座={rule_account}")
     if direction:
@@ -2340,11 +2367,14 @@ def rules_page(msg="", err=False, q=None):
             params["amount_min"] = str(r.amount_min)
         if r.amount_max is not None:
             params["amount_max"] = str(r.amount_max)
+        if r.keyword_exact:
+            params["q_exact"] = "1"
         edit_url = "/search?" + urlencode(params)
         rows += (
             f'<tr><td><input type="checkbox" class="rule-select" value="{i}"></td>'
             f"<td class=\"n\">{i+1}</td>"
-            f"<td>{h(r.keyword_raw)}</td>"
+            f"<td>{h(r.keyword_raw)}"
+            f'{" <span style=\"font-size:12px;color:#666\">（完全一致）</span>" if r.keyword_exact else ""}</td>'
             f"<td>{h(acc)}</td>"
             f"<td>{direction_names[r.direction]}</td>"
             f"<td class=\"n\">{h(day) or '—'}</td>"
