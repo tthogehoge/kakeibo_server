@@ -81,7 +81,7 @@ class TransactionPeriodTest(unittest.TestCase):
     def test_search_date_links_to_transaction_anchor(self):
         html = web.search_page({"q": ["test"]})
         self.assertIn(
-            'href="/transactions?day=2024-01-15&amp;transaction_id=502#transaction-502"',
+            'href="/transactions?month=2024-01&amp;transaction_id=502#transaction-502"',
             html,
         )
 

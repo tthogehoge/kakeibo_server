@@ -2422,7 +2422,7 @@ def search_page(q, msg="", err=False):
 
     trs = ""
     for r in rows:
-        transaction_query = urlencode({"day": r["date"], "transaction_id": r["id"]})
+        transaction_query = urlencode({"month": r["date"][:7], "transaction_id": r["id"]})
         trs += (
             f'<tr><td><a href="/transactions?{h(transaction_query)}#transaction-{r["id"]}">'
             f'{h(r["date"])}</a></td><td>{h(r["account"])}</td><td>{h(r["description"])}</td>'
