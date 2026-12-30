@@ -669,6 +669,33 @@ class DashboardTest(unittest.TestCase):
             self.assertIn(f'<a href="{with_children}">食費の明細 →</a>', html)
             self.assertIn(f'<a href="{with_children}">この期間の明細 →</a>', html)
 
+    def test_refund_is_deducted_from_expense_not_added_to_income(self):
+        con = connect(self.db_path)
+        con.executemany(
+            "INSERT INTO transactions(uid,account,date,description,amount,category) "
+            "VALUES(?,?,?,?,?,?)",
+            [
+                ("buy", "bank", "2026-01-05", "buy", -1000, "食費"),
+                ("refund", "bank", "2026-01-06", "refund", 300, "食費"),
+                ("pay", "bank", "2026-01-25", "pay", 5000, "給与"),
+                # 返金が支出を上回るカテゴリは、円グラフから除いて表にだけ出す
+                ("over", "bank", "2026-01-07", "over", 200, "娯楽"),
+            ],
+        )
+        con.commit()
+        con.close()
+
+        html = web.dashboard({"year": ["2026"], "month": ["2026-01"]})
+        yearly = web.dashboard({"year": ["2026"]})
+        self.assertIn('<td class="n pos">5,000</td><td class="n neg">-500</td>', yearly)
+        self.assertIn('<td class="n neg">-700</td><td style', html)
+        self.assertIn('<td class="n pos">200</td><td style', html)
+        income_pie = html.split("<h4>収入内訳</h4>")[1].split("<h4>支出内訳</h4>")[0]
+        self.assertIn(">給与</a>", income_pie)
+        self.assertNotIn(">食費</a>", income_pie)
+        self.assertNotIn(">娯楽</a>", income_pie)
+        self.assertNotIn('height="-', html)
+
     def test_search_category_change_from_bonus_to_dividend(self):
         con = connect(self.db_path)
         con.execute(

@@ -291,6 +291,25 @@ def rollup_category_rows(rows):
     return [{"category": category, "s": amount} for category, amount in totals.items()]
 
 
+def income_expense_conditions():
+    """収入・支出の判定条件。金額の符号ではなくカテゴリ区分で分ける。
+
+    支出カテゴリへの返金（プラス）は支出から差し引き、収入には含めない。
+    未分類と区分のないカテゴリだけは符号で判定する。
+    """
+    kinds = _CATS["kind_of"]
+    income = tuple(c for c, k in kinds.items() if k == "income")
+    expense = tuple(c for c, k in kinds.items() if k == "expense" and c != "未分類")
+    marks = lambda values: ",".join("?" * len(values))
+    other = f"COALESCE(category,'') NOT IN ({marks(income + expense)})"
+    return (
+        (f"(COALESCE(category,'') IN ({marks(income)}) OR ({other} AND amount>0))",
+         income + income + expense),
+        (f"(COALESCE(category,'') IN ({marks(expense)}) OR ({other} AND amount<0))",
+         expense + income + expense),
+    )
+
+
 def page(title, body, msg="", err=False):
     m = f'<div class="msg{" err" if err else ""}">{h(msg)}</div>' if msg else ""
     return f"""<!doctype html><html lang="ja"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -313,13 +332,14 @@ def period_heading(title, url):
 def bar_chart(rows):
     """年別または月別の収入(緑)/支出(赤)を簡易SVG棒グラフで表示"""
     if not rows: return "<p>データがありません。</p>"
-    mx = max(max(r["inc"] or 0, -(r["exp"] or 0)) for r in rows) or 1
+    mx = max(max(r["inc"] or 0, -(r["exp"] or 0), 0) for r in rows) or 1
     w, hh, bw = 60 * len(rows) + 40, 220, 18
     chart = '<div style="overflow-x:auto">'
     s = [chart, f'<svg width="{w}" height="{hh + 30}" role="img">']
     for i, r in enumerate(rows):
         x = 30 + i * 60
-        ih = (r["inc"] or 0) / mx * hh; eh = -(r["exp"] or 0) / mx * hh
+        # 返金などで合計の符号が逆転した期間は、棒の高さを0にする
+        ih = max(r["inc"] or 0, 0) / mx * hh; eh = max(-(r["exp"] or 0), 0) / mx * hh
         s.append(f'<rect x="{x}" y="{hh - ih}" width="{bw}" height="{ih}" fill="#2e9d57"><title>収入 {yen(r["inc"] or 0)}</title></rect>')
         s.append(f'<rect x="{x + bw + 2}" y="{hh - eh}" width="{bw}" height="{eh}" fill="#d9534f"><title>支出 {yen(-(r["exp"] or 0))}</title></rect>')
         label = r["m"] if len(r["m"]) == 4 else r["m"][5:]
@@ -550,16 +570,18 @@ def dashboard(q):
     excluded = tuple(EXCLUDED_CATS)
     not_excluded = (" AND (category IS NULL OR category NOT IN (%s))" % ",".join("?" * len(excluded))) if excluded else ""
 
+    (is_income, income_args), (is_expense, expense_args) = income_expense_conditions()
+
     def sum_by(date_length, where="", args=()):
         return con.execute(
             f"SELECT substr(date,1,{date_length}) m,"
-            " COALESCE(SUM(CASE WHEN amount>0" + not_excluded + " THEN amount END),0) inc,"
-            " COALESCE(SUM(CASE WHEN amount<0" + not_excluded + " THEN amount END),0) exp,"
+            " COALESCE(SUM(CASE WHEN " + is_income + not_excluded + " THEN amount END),0) inc,"
+            " COALESCE(SUM(CASE WHEN " + is_expense + not_excluded + " THEN amount END),0) exp,"
             " COALESCE(SUM(CASE WHEN 1=1" + not_excluded + " THEN amount END),0) net"
             + " FROM transactions"
             + (f" WHERE {where}" if where else "")
             + " GROUP BY m ORDER BY m",
-            ((excluded * 3) + args) if excluded else args,
+            income_args + excluded + expense_args + excluded + excluded + args,
         ).fetchall()
 
     months = sum_by(7)
@@ -637,11 +659,11 @@ def dashboard(q):
         return ("/?" if dashboard_link else "/transactions?") + query
 
     dashboard_url = f"/?{dashboard_filter}" if dashboard_filter else "/"
-    cat_sql = (f"SELECT category, SUM(amount) s FROM transactions WHERE amount<0"
+    cat_sql = (f"SELECT category, SUM(amount) s FROM transactions WHERE {is_expense}"
                f"{' AND ' + category_where if category_where else ''}"
                f"{not_excluded}"
                " GROUP BY category ORDER BY s")
-    expense_rows = con.execute(cat_sql, category_args + excluded).fetchall()
+    expense_rows = con.execute(cat_sql, expense_args + category_args + excluded).fetchall()
     cats = sorted(rollup_category_rows(expense_rows), key=lambda row: row["s"])
     expense_subcategories = _CATS["subcategories"].get("expense", {})
     selected_category = q.get("category", [""])[0]
@@ -662,15 +684,15 @@ def dashboard(q):
             for category, amount in sorted(detail_totals.items(), key=lambda item: item[1])
         ]
     display_cats = detail_cats if selected_category else cats
-    tot = -sum(c["s"] for c in display_cats) or 1
+    tot = sum(max(-c["s"], 0) for c in display_cats) or 1
     income_items = []
     expense_items = []
     if view in ("month", "day"):
         income_rows = con.execute(
             "SELECT category, SUM(amount) s FROM transactions "
-            "WHERE amount>0 AND " + category_where + not_excluded +
+            "WHERE " + is_income + " AND " + category_where + not_excluded +
             " GROUP BY category ORDER BY s DESC",
-            category_args + excluded,
+            income_args + category_args + excluded,
         ).fetchall()
         income_items = [
             {"name": r["category"], "value": r["s"], "href": category_url(r["category"])}
@@ -701,6 +723,8 @@ def dashboard(q):
                     "dashboard_drilldown": drilldown,
                     "detail_href": category_url(category),
                 })
+        income_items = [item for item in income_items if item["value"] > 0]
+        expense_items = [item for item in expense_items if item["value"] > 0]
 
     asset_rows = asset_trend(con, view, selected_year, selected_month)
     asset_current = asset_rows[-1]["value"] if asset_rows else 0
@@ -738,7 +762,7 @@ def dashboard(q):
         else:
             link = detail = f"/transactions?month={selected_month}&day={r['m']}"
         trs += f'<tr><td><a href="{link}">{r["m"]}</a></td><td class="n pos">{yen(r["inc"] or 0)}</td>' \
-               f'<td class="n neg">{yen(r["exp"] or 0)}</td><td class="n {cls(r["net"])}">{yen(r["net"])}</td>' \
+               f'<td class="n {"pos" if (r["exp"] or 0) > 0 else "neg"}">{yen(r["exp"] or 0)}</td><td class="n {cls(r["net"])}">{yen(r["net"])}</td>' \
                f'<td><a href="{h(detail)}">明細</a></td></tr>'
     period_url = f"/transactions?{category_filter}" if category_filter else "/transactions"
     crow_parts = []
@@ -761,8 +785,8 @@ def dashboard(q):
         name_html = f'<a href="{href}"{title}{drilldown_attr}>{h(label)}</a>'
         crow_parts.append(
             f'<tr><td>{name_html}</td>'
-            f'<td class="n neg">{yen(c["s"])}</td><td style="width:45%"><div style="background:#d9534f;height:10px;width:{-c["s"] / tot * 100:.1f}%"></div></td>'
-            f'<td class="n">{-c["s"] / tot * 100:.1f}%</td>'
+            f'<td class="n {cls(c["s"])}">{yen(c["s"])}</td><td style="width:45%"><div style="background:#d9534f;height:10px;width:{max(-c["s"], 0) / tot * 100:.1f}%"></div></td>'
+            f'<td class="n">{max(-c["s"], 0) / tot * 100:.1f}%</td>'
             f'<td><a href="{h(detail_href)}">明細</a></td></tr>'
         )
     crow = "".join(crow_parts)
