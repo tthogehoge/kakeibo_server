@@ -85,6 +85,14 @@ class TransactionPeriodTest(unittest.TestCase):
             html,
         )
 
+    def test_transaction_date_links_to_its_month(self):
+        html = web.transactions({"day": ["2024-01-15"]})
+        self.assertIn(
+            '<a href="/transactions?month=2024-01&amp;transaction_id=502#transaction-502">'
+            '2024-01-15</a>',
+            html,
+        )
+
     def test_transaction_focus_opens_page_containing_target(self):
         html = web.transactions({"day": ["2024-01-15"], "transaction_id": ["2"]})
         self.assertIn('id="transaction-2"', html)

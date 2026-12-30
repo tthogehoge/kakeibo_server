@@ -310,6 +310,12 @@ def income_expense_conditions():
     )
 
 
+def transaction_month_url(row):
+    """明細のある月を開き、その行へ移動するURL（HTMLエスケープ済み）。"""
+    query = urlencode({"month": row["date"][:7], "transaction_id": row["id"]})
+    return f'/transactions?{h(query)}#transaction-{row["id"]}'
+
+
 def page(title, body, msg="", err=False):
     m = f'<div class="msg{" err" if err else ""}">{h(msg)}</div>' if msg else ""
     return f"""<!doctype html><html lang="ja"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -1289,7 +1295,7 @@ def transactions(q, msg="", err=False):
             f'<td><input type="checkbox" name="ids" value="{r["id"]}" '
             f'form="bulk-category-form"></td>'
         )
-        trs += (f'<tr id="transaction-{r["id"]}">{select_cell}<td>{r["date"]}</td><td>{h(r["account"])}</td><td>{h(r["description"])}</td>'
+        trs += (f'<tr id="transaction-{r["id"]}">{select_cell}<td><a href="{transaction_month_url(r)}">{h(r["date"])}</a></td><td>{h(r["account"])}</td><td>{h(r["description"])}</td>'
                 f'<td class="n {cls(r["amount"])}">{yen(r["amount"])}</td>'
                 f'{balance_cell}'
                 f'<td>'
@@ -2422,9 +2428,8 @@ def search_page(q, msg="", err=False):
 
     trs = ""
     for r in rows:
-        transaction_query = urlencode({"month": r["date"][:7], "transaction_id": r["id"]})
         trs += (
-            f'<tr><td><a href="/transactions?{h(transaction_query)}#transaction-{r["id"]}">'
+            f'<tr><td><a href="{transaction_month_url(r)}">'
             f'{h(r["date"])}</a></td><td>{h(r["account"])}</td><td>{h(r["description"])}</td>'
             f'<td class="n {cls(r["amount"])}">{yen(r["amount"])}</td>'
             f'<td>{h(category_label(r["category"] or ""))}</td></tr>'
