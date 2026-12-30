@@ -375,16 +375,18 @@ def pie_chart(items, month, year=""):
             label = f'<a href="{href}"{drilldown_attr}>{h(item["name"])}</a>'
         else:
             label = h(item["name"])
+        detail_href = item.get("detail_href") or href
         legend.append(
             f'<tr><td><span class="pie-dot" style="background:{color}"></span>'
             f'{label}</td>'
-            f'<td>{yen(value)}円</td><td>{share * 100:.1f}%</td></tr>'
+            f'<td>{yen(value)}円</td><td>{share * 100:.1f}%</td>'
+            f'<td><a href="{h(detail_href)}">明細</a></td></tr>'
         )
         angle = end_angle
 
     return (f'<svg viewBox="0 0 200 200" role="img" aria-label="カテゴリ別円グラフ">'
             f'{"".join(segments)}</svg>'
-            f'<table class="pie-legend"><tr><th>カテゴリ</th><th>金額</th><th>比率</th></tr>'
+            f'<table class="pie-legend"><tr><th>カテゴリ</th><th>金額</th><th>比率</th><th>明細</th></tr>'
             f'{"".join(legend)}</table>')
 
 
@@ -625,12 +627,12 @@ def dashboard(q):
     else:
         dashboard_filter = f"year={selected_year}&month={selected_month}"
 
-    def category_url(category, dashboard_link=False):
+    def category_url(category, dashboard_link=False, with_children=None):
         scope = dashboard_filter if dashboard_link else category_filter
         if dashboard_link:
             params = {"category": category}
         else:
-            params = transactions_category_query(category)
+            params = transactions_category_query(category, with_children)
         query = scope + ("&" if scope else "") + urlencode(params)
         return ("/?" if dashboard_link else "/transactions?") + query
 
@@ -671,7 +673,7 @@ def dashboard(q):
             category_args + excluded,
         ).fetchall()
         income_items = [
-            {"name": r["category"], "value": r["s"]}
+            {"name": r["category"], "value": r["s"], "href": category_url(r["category"])}
             for r in sorted(
                 rollup_category_rows(income_rows), key=lambda row: row["s"], reverse=True
             )
@@ -683,7 +685,10 @@ def dashboard(q):
                 expense_items.append({
                     "name": f"{selected_category}（親カテゴリ）" if direct_parent else category,
                     "value": -r["s"],
-                    "href": None if direct_parent else category_url(category),
+                    # 親カテゴリ直下の行は、子を含めず親だけの明細にする
+                    "href": category_url(
+                        category, with_children=False if direct_parent else None
+                    ),
                 })
         else:
             for r in cats:
@@ -694,6 +699,7 @@ def dashboard(q):
                     "value": -r["s"],
                     "href": category_url(category, dashboard_link=drilldown),
                     "dashboard_drilldown": drilldown,
+                    "detail_href": category_url(category),
                 })
 
     asset_rows = asset_trend(con, view, selected_year, selected_month)
@@ -742,20 +748,25 @@ def dashboard(q):
         label = f"{selected_category}（親カテゴリ）" if direct_parent else category
         drilldown_attr = ""
         if selected_category:
-            href = None if direct_parent else category_url(category)
+            href = detail_href = category_url(
+                category, with_children=False if direct_parent else None
+            )
             title = ""
         else:
             drilldown = bool(expense_subcategories.get(category))
             href = category_url(category, dashboard_link=drilldown)
+            detail_href = category_url(category)
             title = ' title="サブカテゴリの内訳を表示"' if drilldown else ""
             drilldown_attr = ' data-dashboard-drilldown="1"' if drilldown else ""
-        name_html = f'<a href="{href}"{title}{drilldown_attr}>{h(label)}</a>' if href else h(label)
+        name_html = f'<a href="{href}"{title}{drilldown_attr}>{h(label)}</a>'
         crow_parts.append(
             f'<tr><td>{name_html}</td>'
             f'<td class="n neg">{yen(c["s"])}</td><td style="width:45%"><div style="background:#d9534f;height:10px;width:{-c["s"] / tot * 100:.1f}%"></div></td>'
-            f'<td class="n">{-c["s"] / tot * 100:.1f}%</td></tr>'
+            f'<td class="n">{-c["s"] / tot * 100:.1f}%</td>'
+            f'<td><a href="{h(detail_href)}">明細</a></td></tr>'
         )
     crow = "".join(crow_parts)
+    category_period_url = category_url(selected_category) if selected_category else period_url
     category_table_title = (
         f"{selected_category}の内訳（{category_scope}）" if selected_category
         else f"カテゴリ別支出（{category_scope}）"
@@ -769,7 +780,8 @@ def dashboard(q):
         pie_year = selected_year if view == "month" else ""
         expense_heading = f"支出内訳: {selected_category}" if selected_category else "支出内訳"
         expense_back = (
-            f'<a href="{dashboard_url}" data-dashboard-drilldown="1">支出内訳に戻る</a>'
+            f'<a href="{dashboard_url}" data-dashboard-drilldown="1">支出内訳に戻る</a> '
+            f'<a href="{h(category_period_url)}">{h(selected_category)}の明細 →</a>'
             if selected_category else ""
         )
         breakdown_card = f"""<div class="card">{period_heading(f"{category_scope} の収入・支出内訳", period_url)}
@@ -797,7 +809,7 @@ def dashboard(q):
 <div class="card">{period_heading(heading, period_url)}{control}{bar_chart(rows)}
 <table><tr><th>{table_label}</th><th class="n">収入</th><th class="n">支出</th><th class="n">差引</th><th>明細</th></tr>{trs}</table></div>
 {asset_section}
-<div class="card" id="dashboard-category-breakdown">{period_heading(category_table_title, period_url)}{category_back}
+<div class="card" id="dashboard-category-breakdown">{period_heading(category_table_title, category_period_url)}{category_back}
 <table>{crow or "<tr><td>データなし</td></tr>"}</table></div>
 <script>{DASHBOARD_JS}</script>"""
     con.close()

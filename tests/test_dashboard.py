@@ -1,6 +1,8 @@
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
+from urllib.parse import urlencode
 
 from kakeibo.db import connect
 import kakeibo.web as web
@@ -634,6 +636,38 @@ class DashboardTest(unittest.TestCase):
                 html = web.dashboard(query)
                 self.assertIn(f'<a href="{period_url}">この期間の明細 →</a>', html)
                 self.assertIn(f'<a href="{row_url}">明細</a>', html)
+
+    def test_parent_category_breakdown_links_to_transactions(self):
+        con = connect(self.db_path)
+        con.executemany(
+            "INSERT INTO transactions(uid,account,date,description,amount,category) "
+            "VALUES(?,?,?,?,?,?)",
+            [
+                ("parent", "bank", "2024-01-05", "parent", -100, "食費"),
+                ("child", "bank", "2024-01-06", "child", -200, "外食テスト"),
+            ],
+        )
+        con.commit()
+        con.close()
+        parent = urlencode({"category": "食費"})
+        with_children = f"/transactions?month=2024-01&amp;{parent}&amp;category_with_children=1"
+        parent_only = f"/transactions?month=2024-01&amp;{parent}"
+
+        children = {"expense": {"食費": ["外食テスト"]}}
+        with patch.dict(web._CATS, {
+            "subcategories": children,
+            "parent_of": {"外食テスト": "食費"},
+            "kind_of": {**web._CATS["kind_of"], "食費": "expense"},
+        }):
+            query = {"year": ["2024"], "month": ["2024-01"]}
+            html = web.dashboard(query)
+            # 円グラフの凡例と下の表の両方から明細へ行ける
+            self.assertEqual(html.count(f'<a href="{with_children}">明細</a>'), 2)
+
+            html = web.dashboard({**query, "category": ["食費"]})
+            self.assertEqual(html.count(f'<a href="{parent_only}">明細</a>'), 2)
+            self.assertIn(f'<a href="{with_children}">食費の明細 →</a>', html)
+            self.assertIn(f'<a href="{with_children}">この期間の明細 →</a>', html)
 
     def test_search_category_change_from_bonus_to_dividend(self):
         con = connect(self.db_path)
