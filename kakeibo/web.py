@@ -43,6 +43,8 @@ def reload_categories():
 # 直近で選んだカテゴリ（明細にカテゴリが無いときの検索ページ初期値）
 LAST_CATEGORY = ""
 EMPTY_CATEGORY = "__empty__"
+# 大型収入と大型支出のカテゴリすべて
+LARGE_CATEGORY = "__large__"
 
 
 def remember_category(cat: str) -> None:
@@ -266,6 +268,12 @@ def apply_category_filter(sql, args, category, with_children=False):
         return sql + " AND (category IS NULL OR category='')", args
     if not category:
         return sql, args
+    if category == LARGE_CATEGORY:
+        values = [*_CATS["large_income_all"], *_CATS["large_expense_all"]]
+        if not values:
+            return sql + " AND 0", args
+        sql += " AND category IN (" + ",".join("?" for _ in values) + ")"
+        return sql, list(args) + values
     children = _CATS["subcategories"].get(_CATS["kind_of"].get(category, ""), {})
     descendants = children.get(category, [])
     if with_children and descendants:
@@ -1219,10 +1227,12 @@ def transactions(q, msg="", err=False):
                 orphans=orphans,
             )
             empty_sel = " selected" if cur == EMPTY_CATEGORY else ""
+            large_sel = " selected" if cur == LARGE_CATEGORY else ""
             return (
                 f'<select name="category">'
                 f'<option value="">{name_jp["category"]}: すべて</option>'
                 f'<option value="{h(EMPTY_CATEGORY)}"{empty_sel}>空</option>'
+                f'<option value="{h(LARGE_CATEGORY)}"{large_sel}>大型収支（すべて）</option>'
                 f'{body}</select>'
             )
         return (
@@ -1867,7 +1877,7 @@ def large_page(q):
             f'<td class="n {cls(inc)}">{yen(inc)}</td>'
             f'<td class="n {cls(exp)}">{yen(exp)}</td>'
             f'<td class="n {cls(inc+exp)}">{yen(inc+exp)}</td>'
-            f'<td><a href="/transactions?{h(link_q)}">明細</a></td></tr>'
+            f'<td><a href="/transactions?{h(link_q + "&category=" + LARGE_CATEGORY)}">明細</a></td></tr>'
         )
     total_inc = sum(inc_by.values())
     total_exp = sum(exp_by.values())

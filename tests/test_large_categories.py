@@ -57,6 +57,16 @@ class LargeCategoriesTest(unittest.TestCase):
         self.assertNotIn("5,000,000", html)
         self.assertNotIn("20,000,000", html)
 
+    def test_period_detail_link_shows_only_large_transactions(self):
+        self.assertIn(
+            "/transactions?year=2024&amp;category=__large__", web.large_page({})
+        )
+        html = web.transactions({"year": ["2024"], "category": ["__large__"]})
+        self.assertIn("2件", html)
+        self.assertIn('value="__large__" selected', html)
+        self.assertNotIn("スーパー", html)
+        self.assertNotIn("給料", html)
+
     def test_large_page_shows_large_income_and_expense(self):
         html = web.large_page({})
         self.assertIn("大型収支", html)
