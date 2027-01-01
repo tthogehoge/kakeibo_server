@@ -14,7 +14,7 @@ from .parse import Tx, parse_file
 from .db import connect, insert_many, rename_account
 from .categorize import (
     KIND_ORDER, Rule, add_rule, load_categories, load_rules, make_categorizer,
-    matching_rule, save_categories, save_rules,
+    matching_rule, save_categories, save_rules, ancestors, descendants,
 )
 
 CFG = {
@@ -163,8 +163,32 @@ def format_note(note: str) -> str:
 def category_label(category):
     if category == EMPTY_CATEGORY:
         return "空"
-    parent = _CATS["parent_of"].get(category)
-    return f"{parent} / {category}" if parent else category
+    return " / ".join(ancestors(_CATS["parent_of"], category) + [category])
+
+
+def root_category(category):
+    """集計でまとめる先となる最上位のカテゴリ。"""
+    path = ancestors(_CATS["parent_of"], category)
+    return path[0] if path else category
+
+
+def children_map():
+    """全区分の 親 → 子の一覧。カテゴリ名は区分をまたいで重複しない。"""
+    return {
+        parent: children
+        for parents in _CATS["subcategories"].values()
+        for parent, children in parents.items()
+    }
+
+
+def category_tree(root):
+    """root とその配下を (カテゴリ, 深さ) の表示順で返す。"""
+    parent_of = _CATS["parent_of"]
+    base = len(ancestors(parent_of, root))
+    return [(root, 0)] + [
+        (name, len(ancestors(parent_of, name)) - base)
+        for name in descendants(children_map(), root)
+    ]
 
 
 KIND_LABELS = {
@@ -202,25 +226,18 @@ def category_select_options(
         "large_income": _CATS.get("large_income") or [],
         "large_expense": _CATS.get("large_expense") or [],
     }
-    subcategories = _CATS.get("subcategories") or {}
     for kind in KIND_ORDER:
         roots = [name for name in roots_by_kind.get(kind, []) if name]
         if not roots:
             continue
         label = KIND_LABELS.get(kind, kind)
         parts.append(f'<optgroup label="{h(label)}">')
-        for parent in roots:
-            seen.add(parent)
-            sel = " selected" if selected == parent else ""
-            parts.append(f'<option value="{h(parent)}"{sel}>{h(parent)}</option>')
-            for child in subcategories.get(kind, {}).get(parent, []):
-                if not child or child in seen:
-                    continue
-                seen.add(child)
-                sel = " selected" if selected == child else ""
-                parts.append(
-                    f'<option value="{h(child)}"{sel}>　{h(child)}</option>'
-                )
+        for root in roots:
+            for name, depth in category_tree(root):
+                seen.add(name)
+                sel = " selected" if selected == name else ""
+                indent = "　" * depth
+                parts.append(f'<option value="{h(name)}"{sel}>{indent}{h(name)}</option>')
         parts.append("</optgroup>")
     extra = []
     for name in orphans or []:
@@ -245,11 +262,7 @@ def _truthy(v) -> bool:
 
 
 def category_has_children(category) -> bool:
-    if not category:
-        return False
-    return bool(
-        _CATS["subcategories"].get(_CATS["kind_of"].get(category, ""), {}).get(category)
-    )
+    return bool(children_map().get(category))
 
 
 def transactions_category_query(category, with_children=None) -> dict:
@@ -274,10 +287,9 @@ def apply_category_filter(sql, args, category, with_children=False):
             return sql + " AND 0", args
         sql += " AND category IN (" + ",".join("?" for _ in values) + ")"
         return sql, list(args) + values
-    children = _CATS["subcategories"].get(_CATS["kind_of"].get(category, ""), {})
-    descendants = children.get(category, [])
-    if with_children and descendants:
-        values = [category] + list(descendants)
+    below = descendants(children_map(), category) if with_children else []
+    if below:
+        values = [category] + below
         sql += " AND category IN (" + ",".join("?" for _ in values) + ")"
         args = list(args) + values
         return sql, args
@@ -294,8 +306,8 @@ def rollup_category_rows(rows):
     totals = {}
     for row in rows:
         category = row["category"] or "未分類"
-        parent = _CATS["parent_of"].get(category, category)
-        totals[parent] = totals.get(parent, 0) + row["s"]
+        root = root_category(category)
+        totals[root] = totals.get(root, 0) + row["s"]
     return [{"category": category, "s": amount} for category, amount in totals.items()]
 
 
@@ -679,20 +691,24 @@ def dashboard(q):
                " GROUP BY category ORDER BY s")
     expense_rows = con.execute(cat_sql, expense_args + category_args + excluded).fetchall()
     cats = sorted(rollup_category_rows(expense_rows), key=lambda row: row["s"])
-    expense_subcategories = _CATS["subcategories"].get("expense", {})
     selected_category = q.get("category", [""])[0]
-    if (selected_category not in {c["category"] for c in cats}
-            or not expense_subcategories.get(selected_category)):
+    detail_totals = {}
+    if (_CATS["kind_of"].get(selected_category) == "expense"
+            and category_has_children(selected_category)):
+        # 選択カテゴリ直下の明細と、子ごと（孫以下を含む）の合計に分ける
+        for row in expense_rows:
+            category = row["category"] or "未分類"
+            path = ancestors(_CATS["parent_of"], category) + [category]
+            if selected_category not in path:
+                continue
+            below = path[path.index(selected_category) + 1:]
+            key = below[0] if below else selected_category
+            detail_totals[key] = detail_totals.get(key, 0) + row["s"]
+    if not detail_totals:
         selected_category = ""
 
     detail_cats = []
     if selected_category:
-        detail_totals = {}
-        for row in expense_rows:
-            category = row["category"] or "未分類"
-            if (category == selected_category
-                    or _CATS["parent_of"].get(category) == selected_category):
-                detail_totals[category] = detail_totals.get(category, 0) + row["s"]
         detail_cats = [
             {"category": category, "s": amount}
             for category, amount in sorted(detail_totals.items(), key=lambda item: item[1])
@@ -718,18 +734,24 @@ def dashboard(q):
             for r in detail_cats:
                 category = r["category"]
                 direct_parent = category == selected_category
+                drilldown = not direct_parent and category_has_children(category)
                 expense_items.append({
                     "name": f"{selected_category}（親カテゴリ）" if direct_parent else category,
                     "value": -r["s"],
                     # 親カテゴリ直下の行は、子を含めず親だけの明細にする
                     "href": category_url(
+                        category, dashboard_link=drilldown,
+                        with_children=False if direct_parent else None,
+                    ),
+                    "dashboard_drilldown": drilldown,
+                    "detail_href": category_url(
                         category, with_children=False if direct_parent else None
                     ),
                 })
         else:
             for r in cats:
                 category = r["category"] or "未分類"
-                drilldown = bool(expense_subcategories.get(category))
+                drilldown = category_has_children(category)
                 expense_items.append({
                     "name": category,
                     "value": -r["s"],
@@ -785,17 +807,12 @@ def dashboard(q):
         direct_parent = bool(selected_category) and category == selected_category
         label = f"{selected_category}（親カテゴリ）" if direct_parent else category
         drilldown_attr = ""
-        if selected_category:
-            href = detail_href = category_url(
-                category, with_children=False if direct_parent else None
-            )
-            title = ""
-        else:
-            drilldown = bool(expense_subcategories.get(category))
-            href = category_url(category, dashboard_link=drilldown)
-            detail_href = category_url(category)
-            title = ' title="サブカテゴリの内訳を表示"' if drilldown else ""
-            drilldown_attr = ' data-dashboard-drilldown="1"' if drilldown else ""
+        drilldown = not direct_parent and category_has_children(category)
+        with_children = False if direct_parent else None
+        href = category_url(category, dashboard_link=drilldown, with_children=with_children)
+        detail_href = category_url(category, with_children=with_children)
+        title = ' title="サブカテゴリの内訳を表示"' if drilldown else ""
+        drilldown_attr = ' data-dashboard-drilldown="1"' if drilldown else ""
         name_html = f'<a href="{href}"{title}{drilldown_attr}>{h(label)}</a>'
         crow_parts.append(
             f'<tr><td>{name_html}</td>'
@@ -809,8 +826,12 @@ def dashboard(q):
         f"{selected_category}の内訳（{category_scope}）" if selected_category
         else f"カテゴリ別支出（{category_scope}）"
     )
+    # 内訳の戻り先は一つ上の階層。最上位の内訳からは全体へ戻る
+    up_category = _CATS["parent_of"].get(selected_category, "")
+    up_url = category_url(up_category, dashboard_link=True) if up_category else dashboard_url
     category_back = (
-        f'<p><a href="{dashboard_url}" data-dashboard-drilldown="1">← カテゴリ別支出に戻る</a></p>'
+        f'<p><a href="{h(up_url)}" data-dashboard-drilldown="1">← '
+        f'{h(up_category + "の内訳" if up_category else "カテゴリ別支出")}に戻る</a></p>'
         if selected_category else ""
     )
     breakdown_card = ""
@@ -818,7 +839,8 @@ def dashboard(q):
         pie_year = selected_year if view == "month" else ""
         expense_heading = f"支出内訳: {selected_category}" if selected_category else "支出内訳"
         expense_back = (
-            f'<a href="{dashboard_url}" data-dashboard-drilldown="1">支出内訳に戻る</a> '
+            f'<a href="{h(up_url)}" data-dashboard-drilldown="1">'
+            f'{h(up_category + "の内訳" if up_category else "支出内訳")}に戻る</a> '
             f'<a href="{h(category_period_url)}">{h(selected_category)}の明細 →</a>'
             if selected_category else ""
         )
@@ -1886,8 +1908,8 @@ def large_page(q):
         rolled = {}
         for r in rows:
             cat = r["category"] or "未分類"
-            parent = _CATS["parent_of"].get(cat, cat)
-            rolled[parent] = rolled.get(parent, 0) + r["s"]
+            root = root_category(cat)
+            rolled[root] = rolled.get(root, 0) + r["s"]
         items = sorted(rolled.items(), key=lambda x: abs(x[1]), reverse=True)
         body_rows = "".join(
             f'<tr><td><a href="/transactions?{h(filt + ("&" if filt else "") + urlencode(transactions_category_query(name)))}">'
@@ -1958,17 +1980,22 @@ def categories_page(msg="", err=False):
         "large_expense": c["large_expense"],
     }
 
-    def row(name, kind, parent="", has_children=False):
+    def row(name, kind, parent="", depth=0):
         kind_names = {
             "expense": "支出", "income": "収入", "neutral": "振替",
             "large_income": "大型収入", "large_expense": "大型支出",
         }
-        parents = [] if has_children else [item for item in roots_by_kind[kind] if item != name]
+        # 自分自身と配下へは移動できない（循環するため）
+        blocked = {name, *descendants(children_map(), name)}
+        parents = [
+            item for root in roots_by_kind[kind] for item, _ in category_tree(root)
+            if item not in blocked
+        ]
         move_options = (
             f'<option value=""{" selected" if not parent else ""}>カテゴリに昇格</option>'
             + "".join(
                 f'<option value="{h(item)}"{" selected" if item == parent else ""}>'
-                f'{h(item)} のサブカテゴリ</option>' for item in parents
+                f'{h(category_label(item))} のサブカテゴリ</option>' for item in parents
             )
         )
         delete = (
@@ -2003,18 +2030,14 @@ def categories_page(msg="", err=False):
             f'<select name="parent">{move_options}</select>'
             f'<button type="submit">移動</button></form>'
         )
-        display = f"└ {name}" if parent else name
-        if has_children:
-            display += "（サブカテゴリを移動後に移動できます）"
-            move = "—"
+        display = "　" * max(depth - 1, 0) + (f"└ {name}" if depth else name)
         return f'<tr><td>{h(display)}</td><td>{rename} {change_kind} {move} {delete}</td></tr>'
 
     def section(title, kind, items, note=""):
         rows = ""
-        for name in items:
-            children = c["subcategories"][kind].get(name, [])
-            rows += row(name, kind, has_children=bool(children))
-            rows += "".join(row(child, kind, name) for child in children)
+        for root in items:
+            for name, depth in category_tree(root):
+                rows += row(name, kind, c["parent_of"].get(name, ""), depth)
         return (
             f'<div class="card"><h3>{h(title)}</h3>'
             f'{f"<p style=\"font-size:13px;color:#666\">{h(note)}</p>" if note else ""}'
@@ -2028,7 +2051,8 @@ def categories_page(msg="", err=False):
         ("large_income", "大型収入"), ("large_expense", "大型支出"),
     ):
         parent_options += f'<optgroup label="{title}">' + "".join(
-            f'<option value="{h(name)}">{h(name)}</option>' for name in roots_by_kind[kind]
+            f'<option value="{h(name)}">{"　" * depth}{h(name)}</option>'
+            for root in roots_by_kind[kind] for name, depth in category_tree(root)
         ) + "</optgroup>"
     add_form = """<div class="card"><h3>カテゴリを追加</h3>
 <form method="post" action="/categories" class="filters">
@@ -2053,7 +2077,7 @@ def categories_page(msg="", err=False):
                     "ボーナス以外の大口入金など。ダッシュボードの収入から除外し、「大型収支」ページで確認します。")
     body += section("大型支出（通常の支出に含めない）", "large_expense", roots_by_kind["large_expense"],
                     "住宅購入など大口出金。ダッシュボードの支出から除外し、「大型収支」ページで確認します。")
-    body += '<p style="font-size:13px;color:#666">サブカテゴリは同じ親カテゴリの集計に含まれます。移動時は既存取引も新しい親へ分類し直します。分類変更では親のサブカテゴリも一緒に変更し、サブカテゴリ単体の変更時は親から独立させます。変更は categories.toml に保存されます。</p>'
+    body += '<p style="font-size:13px;color:#666">サブカテゴリは何段でも作れ、上位カテゴリの集計に含まれます。移動時は既存取引も新しい親へ分類し直します。分類変更では配下のサブカテゴリも一緒に変更し、サブカテゴリ単体の変更時は親から独立させます。変更は categories.toml に保存されます。</p>'
     return page("カテゴリ", body, msg, err)
 
 
@@ -2092,7 +2116,7 @@ def do_categories(fields):
             return categories_page("同じ名前のカテゴリがすでにあります", True)
         if parent:
             kind = c["kind_of"].get(parent, "")
-            if kind not in roots or parent not in roots[kind]:
+            if kind not in roots:
                 return categories_page("親カテゴリを選び直してください", True)
         elif kind not in roots:
             return categories_page("種別が不正です", True)
@@ -2118,17 +2142,13 @@ def do_categories(fields):
             return categories_page("同じ名前のカテゴリがすでにあります", True)
 
         old_parent = c["parent_of"].get(name, "")
-        if old_parent:
-            siblings = subcategories[kind][old_parent]
-            siblings[siblings.index(name)] = new_name
-        else:
-            root_names = roots[kind]
-            root_names[root_names.index(name)] = new_name
-            if name in subcategories[kind]:
-                subcategories[kind] = {
-                    new_name if root == name else root: children
-                    for root, children in subcategories[kind].items()
-                }
+        siblings = subcategories[kind][old_parent] if old_parent else roots[kind]
+        siblings[siblings.index(name)] = new_name
+        if name in subcategories[kind]:
+            subcategories[kind] = {
+                new_name if key == name else key: children
+                for key, children in subcategories[kind].items()
+            }
 
         con = connect(CFG["db"])
         cur = con.execute(
@@ -2168,9 +2188,11 @@ def do_categories(fields):
                 del subcategories[old_kind][old_parent]
         else:
             roots[old_kind].remove(name)
-            children = subcategories[old_kind].pop(name, None)
+        # 配下の階層もそのまま新しい分類へ移す
+        for key in [name, *descendants(children_map(), name)]:
+            children = subcategories[old_kind].pop(key, None)
             if children:
-                subcategories[new_kind][name] = children
+                subcategories[new_kind][key] = children
         roots[new_kind].append(name)
         _save_cats()
         reload_categories()
@@ -2188,10 +2210,9 @@ def do_categories(fields):
             return categories_page("カテゴリが見つかりませんでした", True)
         old_parent = c["parent_of"].get(name, "")
         if parent:
-            if parent not in roots[kind] or parent == name:
+            if (c["kind_of"].get(parent) != kind or parent == name
+                    or parent in descendants(children_map(), name)):
                 return categories_page("移動先の親カテゴリが不正です", True)
-            if not old_parent and subcategories[kind].get(name):
-                return categories_page("先にサブカテゴリを移動してください", True)
             if parent == old_parent:
                 return categories_page("すでにそのカテゴリに属しています", True)
 
@@ -2226,7 +2247,7 @@ def do_categories(fields):
         if kind not in roots:
             return categories_page("見つかりませんでした", True)
         parent = c["parent_of"].get(name, "")
-        if not parent and subcategories[kind].get(name):
+        if subcategories[kind].get(name):
             return categories_page("先にサブカテゴリを削除または移動してください", True)
         if parent:
             subcategories[kind][parent].remove(name)

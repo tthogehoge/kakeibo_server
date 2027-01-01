@@ -271,16 +271,40 @@ DEFAULT_LARGE_EXPENSE = ["大型支出"]
 KIND_ORDER = ("expense", "income", "neutral", "large_income", "large_expense")
 
 
+def descendants(children_of, name) -> list[str]:
+    """name の下にある全カテゴリ（子・孫…）を表示順（親の直後に子）で返す。"""
+    out = []
+    stack = list(reversed(children_of.get(name, [])))
+    while stack:
+        current = stack.pop()
+        out.append(current)
+        stack.extend(reversed(children_of.get(current, [])))
+    return out
+
+
+def ancestors(parent_of, name) -> list[str]:
+    """name の祖先を、最上位から直接の親の順で返す。"""
+    out = []
+    while name in parent_of:
+        name = parent_of[name]
+        out.append(name)
+    return out[::-1]
+
+
 def _kind_all(roots, subcategories, kind):
-    return list(roots) + [
-        child
-        for children in subcategories.get(kind, {}).values()
-        for child in children
+    children_of = subcategories.get(kind, {})
+    return [
+        name
+        for root in roots
+        for name in [root] + descendants(children_of, root)
     ]
 
 
 def load_categories(path="categories.toml") -> dict:
-    """categories.toml を読み、カテゴリと2階層のサブカテゴリを返す。"""
+    """categories.toml を読み、カテゴリと多段のサブカテゴリを返す。
+
+    [subcategories.<区分>] は「親 = [子, ...]」の一覧で、子を親にすれば何段でも重ねられる。
+    """
     expense, income, neutral = list(DEFAULT_EXPENSE), list(DEFAULT_INCOME), list(DEFAULT_NEUTRAL)
     # 既存 categories.toml にキーが無い場合は空（後方互換）。新規時のみデフォルト名を入れる。
     large_income, large_expense = [], []
@@ -323,31 +347,31 @@ def load_categories(path="categories.toml") -> dict:
     root_names = [name for names in roots_by_kind.values() for name in names]
     if len(root_names) != len(set(root_names)):
         raise ValueError("カテゴリ名は重複できません")
-    child_names = []
-    for kind, parents in subcategories.items():
-        for parent, children in parents.items():
-            if parent not in roots_by_kind[kind]:
-                raise ValueError(f"サブカテゴリの親が見つかりません: {parent}")
-            child_names.extend(children)
+    child_names = [
+        child
+        for parents in subcategories.values()
+        for children in parents.values()
+        for child in children
+    ]
     if len(child_names) != len(set(child_names)) or set(child_names) & set(root_names):
         raise ValueError("カテゴリ名は重複できません")
 
-    seen = set()
     all_cats = []
     kind_of = {}
     parent_of = {}
     for kind, roots in roots_by_kind.items():
-        for parent in roots:
-            if parent and parent not in seen:
-                seen.add(parent)
-                all_cats.append(parent)
-                kind_of[parent] = kind
-            for child in subcategories[kind].get(parent, []):
-                if child and child not in seen:
-                    seen.add(child)
-                    all_cats.append(child)
-                    kind_of[child] = kind
-                    parent_of[child] = parent
+        parents = subcategories[kind]
+        for name in _kind_all(roots, subcategories, kind):
+            if not name:
+                continue
+            all_cats.append(name)
+            kind_of[name] = kind
+            for child in parents.get(name, []):
+                parent_of[child] = name
+        # 最上位から辿れない親は、未定義の親か循環している
+        for parent in parents:
+            if kind_of.get(parent) != kind:
+                raise ValueError(f"サブカテゴリの親が見つかりません: {parent}")
     return {
         "expense": expense,
         "income": income,

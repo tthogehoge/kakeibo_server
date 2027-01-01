@@ -4,7 +4,7 @@ from pathlib import Path
 from .profile import load_profiles
 from .parse import parse_file, parse_snapshots_file
 from .db import connect, insert_many, save_balance_snapshots
-from .categorize import load_categories, load_rules, make_categorizer
+from .categorize import ancestors, load_categories, load_rules, make_categorizer
 
 
 def cmd_import(a):
@@ -34,8 +34,7 @@ def cmd_list(a):
     if a.account: q += " AND account=?"; args.append(a.account)
     for r in con.execute(q + " ORDER BY date,id", args):
         category = r["category"] or ""
-        parent = categories["parent_of"].get(category)
-        label = f"{parent} / {category}" if parent else category
+        label = " / ".join(ancestors(categories["parent_of"], category) + [category])
         print(f"{r['date']}  {r['account']:<10} {r['amount']:>10,}  {label:<16} {r['description']}")
 
 
@@ -53,8 +52,8 @@ def cmd_summary(a):
     totals = {}
     for r in con.execute(q + " GROUP BY category ORDER BY s", args):
         category = r["category"] or "未分類"
-        parent = categories["parent_of"].get(category, category)
-        totals[parent] = totals.get(parent, 0) + r["s"]
+        root = (ancestors(categories["parent_of"], category) or [category])[0]
+        totals[root] = totals.get(root, 0) + r["s"]
     for category, amount in sorted(totals.items(), key=lambda item: item[1]):
         print(f"{category:<12}{amount:>12,}")
 

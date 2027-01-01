@@ -180,20 +180,66 @@ class CategoryHierarchyTest(unittest.TestCase):
         )[0]
         self.assertLess(breakdown.index("食費</a>"), breakdown.index("住居</a>"))
 
-    def test_cannot_create_a_third_level_by_moving_parent(self):
+    def _three_levels(self):
         save_categories(
-            self.categories_path,
-            ["食費", "住居"],
-            ["給与"],
-            ["振替"],
-            {"expense": {"食費": ["外食"]}},
+            self.categories_path, ["食費", "住居"], ["給与"], ["振替"],
+            {"expense": {"食費": ["外食"], "外食": ["昼食"]}},
         )
         web.reload_categories()
-        html = web.do_categories({
-            "action": ["move"], "name": ["食費"], "parent": ["住居"],
-        })
-        self.assertIn("先にサブカテゴリを移動してください", html)
-        self.assertNotIn("食費", load_categories(self.categories_path)["parent_of"])
+        con = connect(self.db_path)
+        for uid, category, amount in (
+            ("food", "食費", -100), ("restaurant", "外食", -200), ("lunch", "昼食", -400),
+        ):
+            con.execute(
+                "INSERT INTO transactions(uid,account,date,description,amount,category) "
+                "VALUES(?,?,?,?,?,?)",
+                (uid, "bank", "2024-01-10", uid, amount, category),
+            )
+        con.commit()
+        con.close()
+
+    def test_third_level_rollup_filter_and_drilldown(self):
+        self._three_levels()
+        self.assertEqual(web.category_label("昼食"), "食費 / 外食 / 昼食")
+        self.assertIn(">　　昼食</option>", web.category_select_options())
+        html = web.transactions({"category": ["食費"], "category_with_children": ["1"]})
+        self.assertIn("<td>lunch</td>", html)
+        self.assertIn(">-700</td>", web.dashboard({"year": ["2024"]}))
+        html = web.dashboard({"year": ["2024"], "category": ["食費"]})
+        self.assertIn(">-600</td>", html)
+        self.assertIn(f'href="/?year=2024&{urlencode({"category": "外食"})}"', html)
+        html = web.dashboard({"year": ["2024"], "category": ["外食"]})
+        self.assertIn(">-400</td>", html)
+        self.assertIn("食費の内訳に戻る", html)
+
+    def test_move_subtree_and_reject_cycle(self):
+        self._three_levels()
+        html = web.do_categories({"action": ["move"], "name": ["食費"], "parent": ["昼食"]})
+        self.assertIn("移動先の親カテゴリが不正です", html)
+        web.do_categories({"action": ["move"], "name": ["外食"], "parent": ["住居"]})
+        parents = load_categories(self.categories_path)["parent_of"]
+        self.assertEqual((parents["外食"], parents["昼食"]), ("住居", "外食"))
+
+    def test_rename_change_kind_and_delete_middle_level(self):
+        self._three_levels()
+        html = web.do_categories({"action": ["delete"], "name": ["外食"]})
+        self.assertIn("先にサブカテゴリを削除または移動してください", html)
+        web.do_categories({"action": ["rename"], "name": ["外食"], "new_name": ["外で食事"]})
+        self.assertEqual(load_categories(self.categories_path)["parent_of"]["昼食"], "外で食事")
+        web.do_categories({"action": ["change_kind"], "name": ["外で食事"], "new_kind": ["neutral"]})
+        categories = load_categories(self.categories_path)
+        self.assertNotIn("外で食事", categories["parent_of"])
+        self.assertEqual(categories["kind_of"]["昼食"], "neutral")
+        self.assertEqual(categories["parent_of"]["昼食"], "外で食事")
+
+    def test_load_rejects_cyclic_parents(self):
+        self.categories_path.write_text(
+            'expense = ["食費"]\n[subcategories.expense]\n"a" = ["b"]\n"b" = ["a"]\n',
+            encoding="utf-8",
+        )
+        with self.assertRaises(ValueError):
+            load_categories(self.categories_path)
+        self.categories_path.write_text('expense = ["食費"]\n', encoding="utf-8")
 
 
 if __name__ == "__main__":
