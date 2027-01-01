@@ -3,15 +3,17 @@ import unittest
 from pathlib import Path
 
 from kakeibo.parse import parse_csv, rows_to_txs
-from kakeibo.profile import Profile, load_profile
-
-
-ROOT = Path(__file__).resolve().parents[1]
+from kakeibo.profile import Profile
 
 
 class GnuCashImportTest(unittest.TestCase):
     def test_imports_only_the_selected_account_splits(self):
-        profile = load_profile(ROOT / "profiles" / "gnucash_rokin.toml")
+        profile = Profile(
+            name="GnuCash ろうきん", account="ろうきん",
+            date="日付", description="説明", amount="金額数値",
+            filter_column="勘定科目フルネーム",
+            filter_value="資産:流動資産:普通預金:ろうきん",
+        )
         csv_data = (
             "日付,説明,勘定科目フルネーム,金額数値\n"
             "2005年03月31日,開始残高,資産:流動資産:普通預金:ろうきん,393869\n"
