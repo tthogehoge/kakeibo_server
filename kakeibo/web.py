@@ -79,6 +79,12 @@ form.inline{display:inline}.filters{display:flex;gap:8px;flex-wrap:wrap;margin-b
 .asset-summary{display:flex;gap:24px;flex-wrap:wrap;margin:10px 0}.asset-summary strong{font-size:18px}
 .category-save-status{font-size:12px;margin-left:6px;color:#666}.category-save-status.error{color:#c0392b}
 input,select{max-width:100%;box-sizing:border-box}
+/* カテゴリの色。色相は --hue で渡す */
+.cat-chip,.category-tag{display:inline-block;padding:1px 6px;border:1px solid transparent;border-radius:4px}
+.cat-color{background:hsl(var(--hue),75%,89%);border-color:hsl(var(--hue),55%,62%);color:hsl(var(--hue),70%,20%)}
+.uncategorized{background:#fff;border:1px dashed #999;color:#555}
+select.cat-color,select.uncategorized{border-radius:6px}
+select.cat-color option,select.cat-color optgroup,select.uncategorized option{background:#fff;color:#222}
 table.tx .narrow-only{display:none}
 /* 幅の狭い端末向け */
 @media (max-width:700px){
@@ -106,7 +112,7 @@ table.tx.with-balance td:nth-child(7){order:2;flex-basis:100%;text-align:right}
 table.tx.with-balance td:nth-child(7)::before{content:"残高 ";color:#777}
 table.tx td:last-child{order:4;flex-basis:100%;display:none;flex-wrap:wrap;align-items:center;gap:6px 16px;padding-top:6px}
 table.tx tr.open td:last-child{display:flex}
-.category-tag{max-width:6em;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;padding:1px 6px;border-radius:4px;background:#eef1f5;color:#456;font-size:12px}
+.category-tag{max-width:6em;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12px}
 .category-tag:empty{display:none}
 .ops-toggle{min-width:36px;min-height:32px;padding:2px 6px;border:1px solid #ccc;border-radius:6px;background:#fff;color:#1f3a5f}
 tr.open .ops-toggle{background:#1f3a5f;border-color:#1f3a5f;color:#fff}
@@ -224,6 +230,48 @@ def children_map():
         for parents in _CATS["subcategories"].values()
         for parent, children in parents.items()
     }
+
+
+UNCATEGORIZED = ("", "未分類", "収入(未分類)")
+
+
+def category_hue(category):
+    """カテゴリの色相。サブカテゴリは最上位と同じ色。未分類と未登録は None（灰色）。
+
+    定義順に黄金角ずつ回すので、並んだカテゴリが似た色にならない。
+    """
+    if not category or category in UNCATEGORIZED:
+        return None
+    roots = [
+        name
+        for key in ("expense", "income", "neutral_roots", "large_income", "large_expense")
+        for name in _CATS[key]
+        if name not in UNCATEGORIZED
+    ]
+    root = root_category(category)
+    if root not in roots:
+        return None
+    return round(roots.index(root) * 137.508) % 360
+
+
+def category_color_attrs(category, css_class=""):
+    """色を付ける要素の class と style 属性。"""
+    hue = category_hue(category)
+    names = f"{css_class} {'uncategorized' if hue is None else 'cat-color'}".strip()
+    style = "" if hue is None else f' style="--hue:{hue}"'
+    return f'class="{names}"{style}'
+
+
+def category_chip(category, text):
+    if not text:
+        return ""
+    return f'<span {category_color_attrs(category, "cat-chip")}>{h(text)}</span>'
+
+
+def category_dot(category):
+    hue = category_hue(category)
+    color = "#999" if hue is None else f"hsl({hue},60%,48%)"
+    return f'<span class="pie-dot" style="background:{color}"></span>'
 
 
 def category_tree(root):
@@ -437,7 +485,14 @@ def pie_chart(items, month, year=""):
         value = item["value"]
         share = value / total
         end_angle = angle + share * 360
-        color = colors[i % len(colors)]
+        name = item["name"]
+        hue = category_hue(name)
+        if name in UNCATEGORIZED:
+            color = "#999"
+        elif hue is not None and root_category(name) == name:
+            color = f"hsl({hue},60%,48%)"
+        else:
+            color = colors[i % len(colors)]
         category_query = urlencode({"category": item["name"]})
         custom_href = "href" in item
         href = item.get("href") if custom_href else f"/transactions?{scope}&{category_query}"
@@ -859,9 +914,13 @@ def dashboard(q):
         title = ' title="サブカテゴリの内訳を表示"' if drilldown else ""
         drilldown_attr = ' data-dashboard-drilldown="1"' if drilldown else ""
         name_html = f'<a href="{href}"{title}{drilldown_attr}>{h(label)}</a>'
+        # 内訳表示中は同じ色が並ぶので、印と色分けは最上位の一覧だけ
+        dot = "" if selected_category else category_dot(category)
+        hue = None if selected_category else category_hue(category)
+        bar_color = "#d9534f" if hue is None else f"hsl({hue},60%,48%)"
         crow_parts.append(
-            f'<tr><td>{name_html}</td>'
-            f'<td class="n {cls(c["s"])}">{yen(c["s"])}</td><td style="width:45%"><div style="background:#d9534f;height:10px;width:{max(-c["s"], 0) / tot * 100:.1f}%"></div></td>'
+            f'<tr><td>{dot}{name_html}</td>'
+            f'<td class="n {cls(c["s"])}">{yen(c["s"])}</td><td style="width:45%"><div style="background:{bar_color};height:10px;width:{max(-c["s"], 0) / tot * 100:.1f}%"></div></td>'
             f'<td class="n">{max(-c["s"], 0) / tot * 100:.1f}%</td>'
             f'<td><a href="{h(detail_href)}">明細</a></td></tr>'
         )
@@ -1373,7 +1432,7 @@ def transactions(q, msg="", err=False):
             f'form="bulk-category-form"></td>'
         )
         trs += (f'<tr id="transaction-{r["id"]}">{select_cell}<td><a href="{transaction_month_url(r)}">{h(r["date"])}</a></td><td>{h(r["account"])}</td><td>{h(r["description"])}</td>'
-                f'<td class="narrow-only"><span class="category-tag" title="{h(category_label(r["category"] or ""))}">{h(r["category"] or "")}</span>'
+                f'<td class="narrow-only"><span {category_color_attrs(r["category"], "category-tag")} title="{h(category_label(r["category"] or ""))}">{h(r["category"] or "")}</span>'
                 f'<button type="button" class="ops-toggle" aria-expanded="false" aria-label="カテゴリ変更・編集・削除・検索">✎</button></td>'
                 f'<td class="n {cls(r["amount"])}">{yen(r["amount"])}</td>'
                 f'{balance_cell}'
@@ -1381,7 +1440,7 @@ def transactions(q, msg="", err=False):
                 f'<form class="inline transaction-category-form" method="post" action="/category">'
                 f'<input type="hidden" name="id" value="{r["id"]}">'
                 f'<input type="hidden" name="back" value="{back}">'
-                f'<select name="category" data-saved-category="{h(r["category"] or "")}">{co}</select>'
+                f'<select name="category" {category_color_attrs(r["category"])} data-saved-category="{h(r["category"] or "")}">{co}</select>'
                 f'</form><span class="category-save-status" role="status" aria-live="polite"></span> '
                 f'<a href="/transaction/edit?id={r["id"]}">編集</a> '
                 f'<form class="inline" method="post" action="/transaction/delete" '
@@ -1390,6 +1449,11 @@ def transactions(q, msg="", err=False):
                 f'<input type="hidden" name="back" value="{back}">'
                 f'<button type="submit">削除</button></form> '
                 f'<a href="/search?{sq}">検索</a></td></tr>')
+    # <script> 内に埋め込むので "<" はエスケープする
+    category_hues_json = json.dumps(
+        {name: category_hue(name) for name in CATS if category_hue(name) is not None},
+        ensure_ascii=False,
+    ).replace("<", "\\u003c")
     body = f"""<div class="card"><form class="filters" method="get">
 {_period_controls(con, q, year, month, day)}{sel(g('account'), accts, 'account')}{sel(g('category'), None, 'category')}
 <label><input type="checkbox" name="category_with_children" value="1"{" checked" if _truthy(g("category_with_children")) else ""}> サブカテゴリも含む</label>
@@ -1405,6 +1469,7 @@ def transactions(q, msg="", err=False):
 <div id="transaction-pagination">{pagination}</div>
 <span id="transaction-scroll-status" role="status" aria-live="polite"></span></div>
 <script>
+const categoryHues = {category_hues_json};
 document.addEventListener("change", async event => {{
   const select = event.target;
   if (!select.matches('.transaction-category-form select[name="category"]')) return;
@@ -1429,6 +1494,12 @@ document.addEventListener("change", async event => {{
     const tag = form.closest("tr").querySelector(".category-tag");
     tag.textContent = select.value;
     tag.title = select.selectedOptions[0]?.textContent.trim() || "";
+    const hue = categoryHues[select.value];
+    for (const element of [tag, select]) {{
+      element.classList.toggle("cat-color", hue !== undefined);
+      element.classList.toggle("uncategorized", hue === undefined);
+      element.style.setProperty("--hue", hue ?? 0);
+    }}
     status.textContent = "保存しました";
   }} catch (error) {{
     select.value = previous;
@@ -1618,7 +1689,7 @@ def duplicates_page(msg="", err=False):
                 f'<td>{h(r["account"])}</td><td>{r["date"]}</td>'
                 f'<td class="n">{yen(r["amount"])}</td><td class="n">{balance_display}</td>'
                 f'<td>{h(r["description"])}</td>'
-                f'<td>{h(category_label(r["category"] or ""))}</td>'
+                f'<td>{category_chip(r["category"], category_label(r["category"] or ""))}</td>'
                 f'<td>{r["match_type"]}</td><td>{r["duplicate_count"]}件</td></tr>'
             )
     body = f"""<div class="card"><h3>重複候補</h3>
@@ -1971,7 +2042,7 @@ def large_page(q):
         items = sorted(rolled.items(), key=lambda x: abs(x[1]), reverse=True)
         body_rows = "".join(
             f'<tr><td><a href="/transactions?{h(filt + ("&" if filt else "") + urlencode(transactions_category_query(name)))}">'
-            f'{h(category_label(name))}</a></td>'
+            f'{category_chip(name, category_label(name))}</a></td>'
             f'<td class="n {cls(val)}">{yen(val)}</td></tr>'
             for name, val in items
         ) or '<tr><td colspan=2>該当なし</td></tr>'
@@ -2520,7 +2591,7 @@ def search_page(q, msg="", err=False):
             f'<tr><td><a href="{transaction_month_url(r)}">'
             f'{h(r["date"])}</a></td><td>{h(r["account"])}</td><td>{h(r["description"])}</td>'
             f'<td class="n {cls(r["amount"])}">{yen(r["amount"])}</td>'
-            f'<td>{h(category_label(r["category"] or ""))}</td></tr>'
+            f'<td>{category_chip(r["category"], category_label(r["category"] or ""))}</td></tr>'
         )
     total = sum(r["amount"] for r in rows) if rows else 0
 
