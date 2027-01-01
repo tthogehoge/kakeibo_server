@@ -25,10 +25,12 @@ class Profile:
     amount_sign: int = 1              # amount列で「出金が正」なら -1 (カード明細など)
     era: bool = False                 # 和暦(R6.1.5 など)を使う場合
     filter_column: str | int | None = None
-    filter_value: str | None = None
+    filter_value: str | list | None = None   # リストならいずれかに一致
     pdf_table_settings: dict = field(default_factory=dict)
     # balanceタイプ用: スナップショットの備考に含める列
     note: str | int | list | None = None
+    # balanceタイプ用: 日付列がない「現在の残高」一覧。取込日の残高として登録する
+    current: bool = False
 
 
 def load_profile(path: str | Path) -> Profile:

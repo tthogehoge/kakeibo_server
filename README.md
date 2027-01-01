@@ -11,6 +11,10 @@ python -m kakeibo import gnucash_rokin path/to/gnucash.csv
 - 環境変数 `KAKEIBO_DB` / `KAKEIBO_CATEGORIES` / `KAKEIBO_RULES` を設定すると既定の保存先にできます。対応する `--db` / `--categories` / `--rules` 指定が優先されます。`~` と環境変数もパス内で展開できます。
 - 依存: Python 3.11+ のみ(PDF取り込みを使う場合は `pip install pdfplumber`)
 - 銀行ごとの設定: `profiles/*.toml` / 分類ルール: `rules.toml`
+- 残高一覧の設定（`chugin_teiki`, `jibun_teiki`, `sony_summary_asset`, `sony_summary_loan`）は口座の残高を登録します
+  - `jibun_teiki` と `sony_summary_*` は日付がないので取込日の残高になります。同じ日の取り込み直しは置き換え、過去の日の分は履歴として残ります
+  - `sony_summary_asset` と `sony_summary_loan` には同じファイルを指定します
+  - `chugin_teiki` は取り込むたびに追加されるので、取り直すときは口座ページで古い残高を削除してください
 - GnuCashの取引レポートCSVは「勘定科目別の取引」を含めてエクスポートし、`gnucash_rokin` 設定で取り込めます。設定はサンプルの「ろうきん」勘定科目に絞っています。
 - 既定は 127.0.0.1 のみで待ち受けます（外部公開しないでください。認証はありません）
   - LAN などから接続したい場合のみ: `python -m kakeibo.web --host 0.0.0.0`

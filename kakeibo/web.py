@@ -1744,7 +1744,7 @@ def parse_multipart(headers, body: bytes):
 
 def do_import(fields, files):
     from .parse import parse_snapshots_file
-    from .db import add_balance_snapshot
+    from .db import save_balance_snapshots
     ps = load_profiles(CFG["profiles"])
     p = ps.get(fields.get("bank", ""))
     if not p: return import_form("設定が見つかりません", True)
@@ -1757,8 +1757,7 @@ def do_import(fields, files):
                 t.write(data); path = t.name
             try:
                 snapshots = parse_snapshots_file(path, p)
-                for s in snapshots:
-                    add_balance_snapshot(con, s["account"], s["date"], s["balance"], s["note"])
+                save_balance_snapshots(con, snapshots)
                 lines.append(f"{fn}: 残高{len(snapshots)}件を登録")
             except Exception as e:
                 lines.append(f"{fn}: 失敗 - {type(e).__name__}: {e}")

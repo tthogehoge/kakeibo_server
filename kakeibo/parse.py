@@ -60,6 +60,11 @@ def _col(row: list[str], header: list[str] | None, key):
     return row[i] if i < len(row) else None
 
 
+def _matches(value, expected: str | list) -> bool:
+    values = expected if isinstance(expected, list) else [expected]
+    return _clean(value) in [_clean(v) for v in values]
+
+
 def rows_to_txs(rows: list[list[str]], p: Profile, has_header: bool = True) -> list[Tx]:
     header = rows[0] if has_header else None
     body = rows[1:] if has_header else rows
@@ -69,7 +74,7 @@ def rows_to_txs(rows: list[list[str]], p: Profile, has_header: bool = True) -> l
     for row in body:
         if not any(_clean(c) for c in row): continue
         if p.filter_column is not None:
-            if _clean(_col(row, header, p.filter_column)) != _clean(p.filter_value):
+            if not _matches(_col(row, header, p.filter_column), p.filter_value):
                 continue
         ds = _col(row, header, p.date)
         try:
@@ -109,15 +114,19 @@ def rows_to_snapshots(rows: list[list[str]], p: Profile, has_header: bool = True
     for row in body:
         if not any(_clean(c) for c in row): continue
         if p.filter_column is not None:
-            if _clean(_col(row, header, p.filter_column)) != _clean(p.filter_value):
+            if not _matches(_col(row, header, p.filter_column), p.filter_value):
                 continue
-        ds = _col(row, header, p.date)
-        try:
-            d = parse_date(ds, p.date_format, p.era)
-        except (ValueError, TypeError):
-            continue    # 合計行・注記行などは読み飛ばす
+        if p.current:
+            d = date.today()
+        else:
+            ds = _col(row, header, p.date)
+            try:
+                d = parse_date(ds, p.date_format, p.era)
+            except (ValueError, TypeError):
+                continue    # 合計行・注記行などは読み飛ばす
         bal = parse_amount(_col(row, header, p.balance))
         if bal is None: continue
+        bal *= p.amount_sign    # 借入残高は -1 で負債にする
         # 備考列をJSONオブジェクトとして保存（列名をキーにする）
         note_obj = {}
         if p.note is not None:
@@ -131,6 +140,7 @@ def rows_to_snapshots(rows: list[list[str]], p: Profile, has_header: bool = True
             "date": d.isoformat(),
             "balance": bal,
             "note": json.dumps(note_obj, ensure_ascii=False) if note_obj else "",
+            "current": p.current,
         })
     return out
 

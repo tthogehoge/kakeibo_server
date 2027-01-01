@@ -46,7 +46,8 @@ CREATE TABLE IF NOT EXISTS account_balance_snapshots(
   date TEXT NOT NULL,
   balance INTEGER NOT NULL,
   note TEXT,
-  created_at TEXT DEFAULT CURRENT_TIMESTAMP
+  created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+  is_current INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_balance_snapshots_account_date
   ON account_balance_snapshots(account, date);
@@ -71,6 +72,12 @@ def connect(path="kakeibo.db") -> sqlite3.Connection:
     con = sqlite3.connect(":memory:" if resolved == Path(":memory:") else str(resolved))
     con.row_factory = sqlite3.Row
     con.executescript(SCHEMA)
+    # 既存DBに後から追加した列
+    columns = {r["name"] for r in con.execute("PRAGMA table_info(account_balance_snapshots)")}
+    if "is_current" not in columns:
+        with con:
+            con.execute("ALTER TABLE account_balance_snapshots "
+                        "ADD COLUMN is_current INTEGER NOT NULL DEFAULT 0")
     return con
 
 
@@ -188,6 +195,26 @@ def add_balance_snapshot(con, account: str, date_str: str, balance: int, note: s
         return cur.lastrowid
 
 
+def save_balance_snapshots(con, snapshots: list[dict]) -> int:
+    """CSVから読んだスナップショットをまとめて登録し、件数を返す。
+
+    current の行は同じ口座・同じ日の current を置き換える（取り込み直しで二重にしない）。
+    """
+    with con:
+        for account, day in {(s["account"], s["date"]) for s in snapshots if s.get("current")}:
+            con.execute(
+                "DELETE FROM account_balance_snapshots "
+                "WHERE account=? AND date=? AND is_current=1", (account, day),
+            )
+        con.executemany(
+            "INSERT INTO account_balance_snapshots(account,date,balance,note,is_current) "
+            "VALUES(?,?,?,?,?)",
+            [(s["account"], s["date"], s["balance"], s["note"] or None, int(s.get("current", False)))
+             for s in snapshots],
+        )
+    return len(snapshots)
+
+
 def delete_balance_snapshot(con, snapshot_id: int) -> bool:
     """残高スナップショットを削除。成功時True。"""
     with con:
@@ -218,16 +245,20 @@ def latest_balance_as_of(con, account: str, as_of_date: str) -> tuple[int | None
     これは定期預金など、複数の預入が各行に記録されるケースに対応する。
     手動で残高を修正する場合も、古いスナップショットを削除してから新規登録する運用とする。
 
+    ただし current（現在残高の一覧から取り込んだもの）は、指定日以下で最も新しい日の分だけを数える。
+
     スナップショットがない口座は、明細の残高列から最新のものを採用する。
     """
     # スナップショットを全件取得して合計
     snap_rows = con.execute(
-        "SELECT date, balance FROM account_balance_snapshots "
+        "SELECT date, balance, is_current FROM account_balance_snapshots "
         "WHERE account=? AND date<=?",
         (account, as_of_date),
     ).fetchall()
     if snap_rows:
-        total = sum(r["balance"] for r in snap_rows)
+        latest = max((r["date"] for r in snap_rows if r["is_current"]), default=None)
+        total = sum(r["balance"] for r in snap_rows
+                    if not r["is_current"] or r["date"] == latest)
         return total, "snapshot"
 
     # スナップショットがない場合は、明細の残高列から最新を採用

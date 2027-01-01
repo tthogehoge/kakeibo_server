@@ -3,7 +3,7 @@ import argparse, os, sys
 from pathlib import Path
 from .profile import load_profiles
 from .parse import parse_file, parse_snapshots_file
-from .db import connect, insert_many, add_balance_snapshot
+from .db import connect, insert_many, save_balance_snapshots
 from .categorize import load_categories, load_rules, make_categorizer
 
 
@@ -16,10 +16,7 @@ def cmd_import(a):
     if p.type == "balance":
         for f in a.files:
             snapshots = parse_snapshots_file(f, p)
-            added = 0
-            for s in snapshots:
-                add_balance_snapshot(con, s["account"], s["date"], s["balance"], s["note"])
-                added += 1
+            added = save_balance_snapshots(con, snapshots)
             print(f"{f}: 残高{added}件を登録")
     else:
         cat = make_categorizer(load_rules(a.rules))
