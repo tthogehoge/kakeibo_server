@@ -78,6 +78,44 @@ form.inline{display:inline}.filters{display:flex;gap:8px;flex-wrap:wrap;margin-b
 .asset-chart{width:100%;overflow-x:auto}.asset-chart svg{max-width:100%;height:auto;min-width:520px}
 .asset-summary{display:flex;gap:24px;flex-wrap:wrap;margin:10px 0}.asset-summary strong{font-size:18px}
 .category-save-status{font-size:12px;margin-left:6px;color:#666}.category-save-status.error{color:#c0392b}
+input,select{max-width:100%;box-sizing:border-box}
+/* 幅の狭い端末向け */
+@media (max-width:700px){
+header{flex-wrap:wrap;gap:4px 14px;padding:8px 12px}header a{padding:4px 0;font-size:14px}
+main{margin:8px auto;padding:0 8px}.card{padding:12px;margin-bottom:8px;overflow-x:auto}
+input,select,textarea{font-size:16px}
+th,td{padding:6px 4px;font-size:13px}td.n{white-space:nowrap}
+.pie-grid{grid-template-columns:minmax(0,1fr)}
+.category-summary td:nth-child(3){display:none}
+.wide th,.wide td{white-space:nowrap}
+/* 明細・検索・カテゴリは、1件を1ブロックに組み替える */
+table.rows,table.rows tbody{display:block}
+table.rows thead,table.rows tr:has(>th){display:none}
+table.rows tr{display:grid;gap:4px 8px;align-items:center;padding:10px 0;border-bottom:1px solid #ddd}
+table.rows td{display:block;padding:0;border:0;min-width:0;overflow-wrap:anywhere}
+table.tx tr{grid-template-columns:auto auto minmax(0,1fr) auto;grid-template-areas:"check date account amount" "desc desc desc desc" "ops ops ops ops"}
+table.tx.with-balance tr{grid-template-areas:"check date account amount" "desc desc desc balance" "ops ops ops ops"}
+table.tx td:nth-child(1){grid-area:check}table.tx input[type=checkbox]{width:20px;height:20px;margin:0}
+table.tx td:nth-child(2){grid-area:date;white-space:nowrap}
+table.tx td:nth-child(3){grid-area:account;color:#666}
+table.tx td:nth-child(4){grid-area:desc;font-size:14px}
+table.tx td:nth-child(5){grid-area:amount;text-align:right;font-size:15px;font-weight:bold}
+table.tx.with-balance td:nth-child(6){grid-area:balance;text-align:right}
+table.tx.with-balance td:nth-child(6)::before{content:"残高 ";color:#777}
+table.tx td:last-child{grid-area:ops;display:flex;flex-wrap:wrap;align-items:center;gap:6px 16px}
+table.tx .transaction-category-form{flex:1 1 100%}table.tx .transaction-category-form select{width:100%}
+table.tx .category-save-status:empty{display:none}
+table.search tr{grid-template-columns:auto minmax(0,1fr) auto;grid-template-areas:"date account amount" "desc desc desc" "category category category"}
+table.search td:nth-child(1){grid-area:date;white-space:nowrap}
+table.search td:nth-child(2){grid-area:account;color:#666}
+table.search td:nth-child(3){grid-area:desc;font-size:14px}
+table.search td:nth-child(4){grid-area:amount;text-align:right;font-size:15px;font-weight:bold}
+table.search td:nth-child(5){grid-area:category;color:#666}
+table.categories tr{grid-template-columns:minmax(0,1fr)}
+table.categories td:first-child{font-size:15px;font-weight:bold}
+table.categories form.filters{display:flex;margin:0 0 6px}
+table.categories form.filters input:not([type=hidden]),table.categories form.filters select{flex:1;min-width:0}
+}
 """
 
 
@@ -870,7 +908,7 @@ def dashboard(q):
 <table><tr><th>{table_label}</th><th class="n">収入</th><th class="n">支出</th><th class="n">差引</th><th>明細</th></tr>{trs}</table></div>
 {asset_section}
 <div class="card" id="dashboard-category-breakdown">{period_heading(category_table_title, category_period_url)}{category_back}
-<table>{crow or "<tr><td>データなし</td></tr>"}</table></div>
+<table class="category-summary">{crow or "<tr><td>データなし</td></tr>"}</table></div>
 <script>{DASHBOARD_JS}</script>"""
     con.close()
     return page("ダッシュボード", body)
@@ -983,7 +1021,7 @@ def accounts_page(msg="", err=False):
 
     body = f"""<div class="card"><h3>口座一覧</h3>
 <p>{len(all_accounts)}口座 / 残高合計 <b class="{cls(total)}">{yen(total)}</b> 円</p>
-<div style="overflow-x:auto"><table><tr><th>口座</th><th class="n">残高</th><th>残高の根拠</th><th class="n">件数</th><th>最初の明細</th><th>最後の明細</th><th>操作</th></tr>{trs}</table></div>
+<div class="wide" style="overflow-x:auto"><table><tr><th>口座</th><th class="n">残高</th><th>残高の根拠</th><th class="n">件数</th><th>最初の明細</th><th>最後の明細</th><th>操作</th></tr>{trs}</table></div>
 <p style="font-size:13px;color:#666">他の口座と同じ名前にすると統合します。統合は元に戻せません。</p></div>"""
     body += snapshot_form
     body += snapshot_list
@@ -1354,7 +1392,7 @@ def transactions(q, msg="", err=False):
 </form>
 <p>{count}件 / 合計 <b class="{cls(total)}">{yen(total)}</b> 円（500件ずつ表示）</p>
 <p style="font-size:13px;color:#666">「検索」で同口座・同摘要の明細を全期間から開き、金額に応じて収支区分も選択します。給与・賞与などは検索画面で「毎月の日」に幅を付けてルール登録できます。</p>
-<table><thead><tr><th>選択</th><th>日付</th><th>口座</th><th>摘要</th><th class="n">金額</th>{balance_header}<th>カテゴリ</th></tr></thead><tbody id="transaction-rows">{trs}</tbody></table>
+<table class="rows tx{' with-balance' if show_balance else ''}"><thead><tr><th>選択</th><th>日付</th><th>口座</th><th>摘要</th><th class="n">金額</th>{balance_header}<th>カテゴリ</th></tr></thead><tbody id="transaction-rows">{trs}</tbody></table>
 <div id="transaction-pagination">{pagination}</div>
 <span id="transaction-scroll-status" role="status" aria-live="polite"></span></div>
 <script>
@@ -1569,8 +1607,8 @@ def duplicates_page(msg="", err=False):
 <form id="delete-duplicate-candidates" method="post" action="/duplicates/delete-selected">
 <p><button type="button" id="duplicate-auto-check-all">候補全部自動チェック（残高なし優先・各グループ1件残す）</button>
 <button type="button" id="duplicate-clear-check-all">候補全部チェック解除</button></p>
-<table><tr><th>選択（削除）</th><th>口座</th><th>日付</th><th class="n">金額</th><th class="n">残高</th><th>摘要</th><th>カテゴリ</th><th>一致条件</th><th>一致数</th></tr>
-{trs or '<tr><td colspan="9">重複候補はありません</td></tr>'}</table>
+<div class="wide" style="overflow-x:auto"><table><tr><th>選択（削除）</th><th>口座</th><th>日付</th><th class="n">金額</th><th class="n">残高</th><th>摘要</th><th>カテゴリ</th><th>一致条件</th><th>一致数</th></tr>
+{trs or '<tr><td colspan="9">重複候補はありません</td></tr>'}</table></div>
 <p><button type="submit">チェックした明細を削除</button>
 <span id="duplicate-delete-message" role="status" aria-live="polite"></span></p>
 </form></div>
@@ -2041,7 +2079,7 @@ def categories_page(msg="", err=False):
         return (
             f'<div class="card"><h3>{h(title)}</h3>'
             f'{f"<p style=\"font-size:13px;color:#666\">{h(note)}</p>" if note else ""}'
-            f'<table><tr><th>カテゴリ / サブカテゴリ</th><th>操作</th></tr>'
+            f'<table class="rows categories"><tr><th>カテゴリ / サブカテゴリ</th><th>操作</th></tr>'
             f'{rows or "<tr><td colspan=2>なし</td></tr>"}</table></div>'
         )
 
@@ -2519,7 +2557,7 @@ def search_page(q, msg="", err=False):
     body = form + actions
     body += f"""<div class="card">
 <p>{len(rows)}件 / 合計 <b class="{cls(total)}">{yen(total)}</b> 円</p>
-<table><tr><th>日付</th><th>口座</th><th>摘要</th><th class="n">金額</th><th>カテゴリ</th></tr>
+<table class="rows search"><tr><th>日付</th><th>口座</th><th>摘要</th><th class="n">金額</th><th>カテゴリ</th></tr>
 {trs or "<tr><td colspan=5>該当なし</td></tr>"}
 </table></div>"""
     return page("検索", body, msg, err)
@@ -2984,10 +3022,10 @@ def rules_page(msg="", err=False, q=None):
 <button type="button" id="clear-rule-selection">選択解除</button></p>
 {bulk_form}
 {reapply_form}
-<table>
+<div class="wide" style="overflow-x:auto"><table>
 <tr><th>選択</th><th>#</th><th>キーワード</th><th>口座</th><th>収支区分</th><th>毎月の日</th><th>金額</th><th>カテゴリ</th><th>操作</th></tr>
 {rows or "<tr><td colspan=9>該当するルールがありません</td></tr>"}
-</table>
+</table></div>
 <p style="font-size:13px;color:#666">保存先: <code>{h(CFG["rules"])}</code> ／ <a href="/search">検索でルール追加</a></p>
 </div>"""
     selection_script = """<script>
