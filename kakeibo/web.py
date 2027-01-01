@@ -79,6 +79,7 @@ form.inline{display:inline}.filters{display:flex;gap:8px;flex-wrap:wrap;margin-b
 .asset-summary{display:flex;gap:24px;flex-wrap:wrap;margin:10px 0}.asset-summary strong{font-size:18px}
 .category-save-status{font-size:12px;margin-left:6px;color:#666}.category-save-status.error{color:#c0392b}
 input,select{max-width:100%;box-sizing:border-box}
+table.tx .narrow-only{display:none}
 /* 幅の狭い端末向け */
 @media (max-width:700px){
 header{flex-wrap:wrap;gap:4px 14px;padding:8px 12px}header a{padding:4px 0;font-size:14px}
@@ -93,16 +94,22 @@ table.rows,table.rows tbody{display:block}
 table.rows thead,table.rows tr:has(>th){display:none}
 table.rows tr{display:grid;gap:4px 8px;align-items:center;padding:10px 0;border-bottom:1px solid #ddd}
 table.rows td{display:block;padding:0;border:0;min-width:0;overflow-wrap:anywhere}
-table.tx tr{grid-template-columns:auto auto minmax(0,1fr) auto;grid-template-areas:"check date account amount" "desc desc desc desc" "ops ops ops ops"}
-table.tx.with-balance tr{grid-template-areas:"check date account amount" "desc desc desc balance" "ops ops ops ops"}
-table.tx td:nth-child(1){grid-area:check}table.tx input[type=checkbox]{width:20px;height:20px;margin:0}
-table.tx td:nth-child(2){grid-area:date;white-space:nowrap}
-table.tx td:nth-child(3){grid-area:account;color:#666}
-table.tx td:nth-child(4){grid-area:desc;font-size:14px}
-table.tx td:nth-child(5){grid-area:amount;text-align:right;font-size:15px;font-weight:bold}
-table.tx.with-balance td:nth-child(6){grid-area:balance;text-align:right}
-table.tx.with-balance td:nth-child(6)::before{content:"残高 ";color:#777}
-table.tx td:last-child{grid-area:ops;display:flex;flex-wrap:wrap;align-items:center;gap:6px 16px}
+table.tx tr{display:flex;flex-wrap:wrap;gap:2px 8px}
+table.tx tr::before{content:"";order:2;flex-basis:100%}
+table.tx td:nth-child(1){order:1}table.tx input[type=checkbox]{width:20px;height:20px;margin:0}
+table.tx td:nth-child(2){order:1;white-space:nowrap}
+table.tx td:nth-child(3){order:1;flex:1 1 0;color:#666}
+table.tx td:nth-child(4){order:3;flex:1 1 0;font-size:14px}
+table.tx td.narrow-only{order:3;display:flex;align-items:center;gap:6px}
+table.tx td:nth-child(6){order:1;text-align:right;font-size:15px;font-weight:bold}
+table.tx.with-balance td:nth-child(7){order:2;flex-basis:100%;text-align:right}
+table.tx.with-balance td:nth-child(7)::before{content:"残高 ";color:#777}
+table.tx td:last-child{order:4;flex-basis:100%;display:none;flex-wrap:wrap;align-items:center;gap:6px 16px;padding-top:6px}
+table.tx tr.open td:last-child{display:flex}
+.category-tag{max-width:6em;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;padding:1px 6px;border-radius:4px;background:#eef1f5;color:#456;font-size:12px}
+.category-tag:empty{display:none}
+.ops-toggle{min-width:36px;min-height:32px;padding:2px 6px;border:1px solid #ccc;border-radius:6px;background:#fff;color:#1f3a5f}
+tr.open .ops-toggle{background:#1f3a5f;border-color:#1f3a5f;color:#fff}
 table.tx .transaction-category-form{flex:1 1 100%}table.tx .transaction-category-form select{width:100%}
 table.tx .category-save-status:empty{display:none}
 table.search tr{grid-template-columns:auto minmax(0,1fr) auto;grid-template-areas:"date account amount" "desc desc desc" "category category category"}
@@ -1366,6 +1373,8 @@ def transactions(q, msg="", err=False):
             f'form="bulk-category-form"></td>'
         )
         trs += (f'<tr id="transaction-{r["id"]}">{select_cell}<td><a href="{transaction_month_url(r)}">{h(r["date"])}</a></td><td>{h(r["account"])}</td><td>{h(r["description"])}</td>'
+                f'<td class="narrow-only"><span class="category-tag" title="{h(category_label(r["category"] or ""))}">{h(r["category"] or "")}</span>'
+                f'<button type="button" class="ops-toggle" aria-expanded="false" aria-label="カテゴリ変更・編集・削除・検索">✎</button></td>'
                 f'<td class="n {cls(r["amount"])}">{yen(r["amount"])}</td>'
                 f'{balance_cell}'
                 f'<td>'
@@ -1392,7 +1401,7 @@ def transactions(q, msg="", err=False):
 </form>
 <p>{count}件 / 合計 <b class="{cls(total)}">{yen(total)}</b> 円（500件ずつ表示）</p>
 <p style="font-size:13px;color:#666">「検索」で同口座・同摘要の明細を全期間から開き、金額に応じて収支区分も選択します。給与・賞与などは検索画面で「毎月の日」に幅を付けてルール登録できます。</p>
-<table class="rows tx{' with-balance' if show_balance else ''}"><thead><tr><th>選択</th><th>日付</th><th>口座</th><th>摘要</th><th class="n">金額</th>{balance_header}<th>カテゴリ</th></tr></thead><tbody id="transaction-rows">{trs}</tbody></table>
+<table class="rows tx{' with-balance' if show_balance else ''}"><thead><tr><th>選択</th><th>日付</th><th>口座</th><th>摘要</th><th class="narrow-only"></th><th class="n">金額</th>{balance_header}<th>カテゴリ</th></tr></thead><tbody id="transaction-rows">{trs}</tbody></table>
 <div id="transaction-pagination">{pagination}</div>
 <span id="transaction-scroll-status" role="status" aria-live="polite"></span></div>
 <script>
@@ -1417,6 +1426,9 @@ document.addEventListener("change", async event => {{
       ? await response.json() : {{}};
     if (!response.ok) throw new Error(result.error || "カテゴリを保存できませんでした");
     select.dataset.savedCategory = select.value;
+    const tag = form.closest("tr").querySelector(".category-tag");
+    tag.textContent = select.value;
+    tag.title = select.selectedOptions[0]?.textContent.trim() || "";
     status.textContent = "保存しました";
   }} catch (error) {{
     select.value = previous;
@@ -1426,6 +1438,14 @@ document.addEventListener("change", async event => {{
   }} finally {{
     select.disabled = false;
   }}
+}});
+
+// 狭い画面では、行の操作欄をボタンで開閉する（追加読み込みした行にも効く）
+document.addEventListener("click", event => {{
+  const button = event.target.closest(".ops-toggle");
+  if (!button) return;
+  const open = button.closest("tr").classList.toggle("open");
+  button.setAttribute("aria-expanded", String(open));
 }});
 
 const transactionRows = document.getElementById("transaction-rows");
