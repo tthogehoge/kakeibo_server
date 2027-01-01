@@ -45,6 +45,20 @@ LAST_CATEGORY = ""
 EMPTY_CATEGORY = "__empty__"
 # 大型収入と大型支出のカテゴリすべて
 LARGE_CATEGORY = "__large__"
+INCOME_CATEGORY = "__income__"
+EXPENSE_CATEGORY = "__expense__"
+NEUTRAL_CATEGORY = "__neutral__"
+LARGE_INCOME_CATEGORY = "__large_income__"
+LARGE_EXPENSE_CATEGORY = "__large_expense__"
+# 明細の絞り込みで、区分ごとにまとめて表示する選択肢
+GROUP_FILTERS = {
+    INCOME_CATEGORY: "収入（すべて）",
+    EXPENSE_CATEGORY: "支出（すべて）",
+    NEUTRAL_CATEGORY: "振替・移動など（すべて）",
+    LARGE_CATEGORY: "大型収支（すべて）",
+    LARGE_INCOME_CATEGORY: "大型収入（すべて）",
+    LARGE_EXPENSE_CATEGORY: "大型支出（すべて）",
+}
 
 
 def remember_category(cat: str) -> None:
@@ -214,6 +228,8 @@ def format_note(note: str) -> str:
 def category_label(category):
     if category == EMPTY_CATEGORY:
         return "空"
+    if category in GROUP_FILTERS:
+        return GROUP_FILTERS[category]
     return " / ".join(ancestors(_CATS["parent_of"], category) + [category])
 
 
@@ -374,8 +390,26 @@ def apply_category_filter(sql, args, category, with_children=False):
         return sql + " AND (category IS NULL OR category='')", args
     if not category:
         return sql, args
-    if category == LARGE_CATEGORY:
-        values = [*_CATS["large_income_all"], *_CATS["large_expense_all"]]
+    if category in (INCOME_CATEGORY, EXPENSE_CATEGORY):
+        # ダッシュボードの収入・支出と同じ条件にして、合計を一致させる
+        income, expense = income_expense_conditions()
+        condition, values = income if category == INCOME_CATEGORY else expense
+        sql += f" AND {condition}"
+        args = list(args) + list(values)
+        excluded = list(_CATS["excluded"])
+        if excluded:
+            marks = ",".join("?" for _ in excluded)
+            sql += f" AND (category IS NULL OR category NOT IN ({marks}))"
+            args += excluded
+        return sql, args
+    if category in GROUP_FILTERS:
+        keys = {
+            NEUTRAL_CATEGORY: ("neutral",),
+            LARGE_CATEGORY: ("large_income_all", "large_expense_all"),
+            LARGE_INCOME_CATEGORY: ("large_income_all",),
+            LARGE_EXPENSE_CATEGORY: ("large_expense_all",),
+        }[category]
+        values = [name for key in keys for name in _CATS[key]]
         if not values:
             return sql + " AND 0", args
         sql += " AND category IN (" + ",".join("?" for _ in values) + ")"
@@ -1353,12 +1387,15 @@ def transactions(q, msg="", err=False):
                 orphans=orphans,
             )
             empty_sel = " selected" if cur == EMPTY_CATEGORY else ""
-            large_sel = " selected" if cur == LARGE_CATEGORY else ""
+            group_options = "".join(
+                f'<option value="{h(value)}"{" selected" if value == cur else ""}>{h(label)}</option>'
+                for value, label in GROUP_FILTERS.items()
+            )
             return (
                 f'<select name="category">'
                 f'<option value="">{name_jp["category"]}: すべて</option>'
                 f'<option value="{h(EMPTY_CATEGORY)}"{empty_sel}>空</option>'
-                f'<option value="{h(LARGE_CATEGORY)}"{large_sel}>大型収支（すべて）</option>'
+                f'<optgroup label="まとめて表示">{group_options}</optgroup>'
                 f'{body}</select>'
             )
         return (
