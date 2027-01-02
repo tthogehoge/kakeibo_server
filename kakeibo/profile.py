@@ -18,7 +18,7 @@ class Profile:
     # 列指定: 見出し名(str) か 列番号(int, 0始まり)
     date: str | int = "日付"
     description: str | int | list = "摘要"
-    amount: str | int | None = None          # 符号付き1列の場合
+    amount: str | int | list | None = None   # 符号付き。リストなら合計する(利用額と割引額など)
     deposit: str | int | None = None         # 入金/出金が別列の場合
     withdrawal: str | int | None = None
     balance: str | int | None = None

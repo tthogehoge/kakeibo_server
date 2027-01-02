@@ -82,8 +82,10 @@ def rows_to_txs(rows: list[list[str]], p: Profile, has_header: bool = True) -> l
         except (ValueError, TypeError):
             continue    # 合計行・注記行などは読み飛ばす
         if p.amount is not None:
-            amt = parse_amount(_col(row, header, p.amount))
-            amt = None if amt is None else amt * p.amount_sign
+            cols = p.amount if isinstance(p.amount, list) else [p.amount]
+            values = [parse_amount(_col(row, header, c)) for c in cols]
+            # 先頭の列が空の行は対象外。2列目以降の空欄は0とみなす
+            amt = None if values[0] is None else sum(v or 0 for v in values) * p.amount_sign
         else:
             dep = parse_amount(_col(row, header, p.deposit)) or 0
             wd = parse_amount(_col(row, header, p.withdrawal)) or 0
@@ -166,13 +168,48 @@ def parse_csv_snapshots(path: str | Path, p: Profile) -> list[dict]:
 
 def parse_pdf(path: str | Path, p: Profile) -> list[Tx]:
     import pdfplumber
-    rows: list[list[str]] = []
+    tables: list[list[list[str]]] = []
     with pdfplumber.open(path) as pdf:
         for page in pdf.pages:
             for tbl in page.extract_tables(p.pdf_table_settings or None):
-                rows += [[c or "" for c in r] for r in tbl]
-    rows = rows[p.header_row:]
-    return rows_to_txs(rows, p, has_header=isinstance(p.date, str))
+                tables.append([[c or "" for c in r] for r in tbl])
+    if isinstance(p.date, str):
+        rows = _rows_under_header(tables, p)
+        return rows_to_txs(rows, p)
+    rows = [r for tbl in tables for r in tbl][p.header_row:]
+    return rows_to_txs(rows, p, has_header=False)
+
+
+def _rows_under_header(tables: list[list[list[str]]], p: Profile) -> list[list[str]]:
+    """全ページの表から明細の表を見出しで探し、[見出し, 明細行...] にまとめる。
+
+    明細より前に別の表があってもよい。見出しのない続きの表は列数が同じなら明細とみなす。
+    """
+    keys = []
+    for value in (p.date, p.description, p.amount, p.deposit, p.withdrawal,
+                  p.balance, p.filter_column):
+        keys += value if isinstance(value, list) else [value]
+    names = {_clean(k) for k in keys if isinstance(k, str)}
+    header: list[str] | None = None
+    body: list[list[str]] = []
+    for tbl in tables:
+        found = next((i for i, r in enumerate(tbl) if names <= {_clean(c) for c in r}), None)
+        if found is not None:
+            current = [_clean(c) for c in tbl[found]]
+            if header is None:
+                header = current
+            # ページごとに列の並びが違っても、最初の見出しの順にそろえる
+            order = [current.index(n) if n in current else None for n in header]
+            width = len(tbl[found])
+            rows = tbl[found + 1:]
+        elif header is not None and tbl and len(tbl[0]) == width:
+            rows = tbl
+        else:
+            continue
+        body += [["" if i is None else r[i] for i in order] for r in rows]
+    if header is None:
+        raise KeyError(f"列 {sorted(names)} を見出しに持つ表がPDFにありません")
+    return [header] + body
 
 
 def parse_file(path: str | Path, p: Profile) -> list[Tx]:
